@@ -2233,54 +2233,62 @@ def run_single(args, result) -> int:
         append_debug(debug_log, f"[warning] {run_warning}")
     append_debug(debug_log, "process_image samples collected; starting artifact collection")
 
-    memory_summary = extract_memory_summary(log_text)
-    csv_remotes = find_csv_paths(log_text)
-    if len(csv_remotes) != 1 or not csv_remotes[0].endswith(f"_{validation['pid']}.csv"):
-        raise BenchmarkError("memory CSV does not uniquely match this siq_test PID")
-    csv_dir = work_dir / "csv"
-    csv_dir.mkdir()
+    memory_summary = None
+    csv_remotes = []
     csv_locals: list[Path] = []
     csv_validation = {}
-    for index, csv_remote in enumerate(csv_remotes, start=1):
-        csv_local = csv_dir / Path(csv_remote).name
-        pull_log = work_dir / f"adb_pull_{index:02d}.log"
-        pull_exit = run_logged(
-            [real_adb, '-t', env['_BENCH_TRANSPORT_ID'], "pull", csv_remote, str(csv_local)],
-            repo_root,
-            env,
-            pull_log,
-            args.timeout,
-            debug_log,
-            f"pull memory CSV ({len(csv_remotes)} file)",
-        )
-        if pull_exit != 0 or not csv_local.is_file():
-            # A run script may relocate the sampler CSV instead of leaving it where haio
-            # wrote it. run_transsion_x6765_r2y.sh's run_with_mem_sampling does
-            #     mv <per-pid csv> output/mem_use_info.csv
-            # so the logged path is already gone by the time we pull. The log still names
-            # the per-pid file, which is what binds this CSV to the measured PID above, so
-            # keep the local name and look in the relocated spot too.
-            moved_remote = (
-                PurePosixPath(deployment["input_remote_dir"]).parent / "output" / "mem_use_info.csv"
-            )
+    memory_warning = None
+    try:
+        memory_summary = extract_memory_summary(log_text)
+        csv_remotes = find_csv_paths(log_text)
+        if len(csv_remotes) != 1 or not csv_remotes[0].endswith(f"_{validation['pid']}.csv"):
+            raise BenchmarkError("memory CSV does not uniquely match this siq_test PID")
+        csv_dir = work_dir / "csv"
+        csv_dir.mkdir()
+        for index, csv_remote in enumerate(csv_remotes, start=1):
+            csv_local = csv_dir / Path(csv_remote).name
+            pull_log = work_dir / f"adb_pull_{index:02d}.log"
             pull_exit = run_logged(
-                [real_adb, '-t', env['_BENCH_TRANSPORT_ID'], "pull", str(moved_remote), str(csv_local)],
+                [real_adb, '-t', env['_BENCH_TRANSPORT_ID'], "pull", csv_remote, str(csv_local)],
                 repo_root,
                 env,
-                work_dir / f"adb_pull_{index:02d}_relocated.log",
+                pull_log,
                 args.timeout,
                 debug_log,
-                "pull memory CSV (relocated by the run script)",
+                f"pull memory CSV ({len(csv_remotes)} file)",
             )
             if pull_exit != 0 or not csv_local.is_file():
-                raise BenchmarkError(
-                    f"adb pull failed for {csv_remote} and for {moved_remote}; see {pull_log}"
+                # A run script may relocate the sampler CSV instead of leaving it where haio
+                # wrote it. run_transsion_x6765_r2y.sh's run_with_mem_sampling does
+                #     mv <per-pid csv> output/mem_use_info.csv
+                # so the logged path is already gone by the time we pull. The log still names
+                # the per-pid file, which is what binds this CSV to the measured PID above, so
+                # keep the local name and look in the relocated spot too.
+                moved_remote = (
+                    PurePosixPath(deployment["input_remote_dir"]).parent / "output" / "mem_use_info.csv"
                 )
-        memory, sampling = memory_measurement(csv_local, memory_summary)
-        result['memory'], result['sampling'] = memory, sampling
-        csv_validation[csv_local.name] = sampling
-        csv_locals.append(csv_local)
-    result['validity']['memory'] = 'valid'
+                pull_exit = run_logged(
+                    [real_adb, '-t', env['_BENCH_TRANSPORT_ID'], "pull", str(moved_remote), str(csv_local)],
+                    repo_root,
+                    env,
+                    work_dir / f"adb_pull_{index:02d}_relocated.log",
+                    args.timeout,
+                    debug_log,
+                    "pull memory CSV (relocated by the run script)",
+                )
+                if pull_exit != 0 or not csv_local.is_file():
+                    raise BenchmarkError(
+                        f"adb pull failed for {csv_remote} and for {moved_remote}; see {pull_log}"
+                    )
+            memory, sampling = memory_measurement(csv_local, memory_summary)
+            result['memory'], result['sampling'] = memory, sampling
+            csv_validation[csv_local.name] = sampling
+            csv_locals.append(csv_local)
+        result['validity']['memory'] = 'valid'
+    except (OSError, BenchmarkError) as exc:
+        memory_warning = 'memory metrics unavailable; performance results retained'
+        result['validity']['memory'] = 'warning'
+        append_debug(debug_log, f"[warning] {memory_warning}: {safe_error(exc)['message']}")
     result['measurement_valid'] = True
     result['phase'] = 'host_postprocess'
 
@@ -2318,7 +2326,8 @@ def run_single(args, result) -> int:
     timing_statistics = {name: metric['statistics'] for name, metric in performance.items()
                          if metric['statistics'] is not None}
     if not args.json:
-        sys.stdout.write(memory_summary + '\n')
+        if memory_summary:
+            sys.stdout.write(memory_summary + '\n')
         sys.stdout.write(performance_report)
         sys.stdout.flush()
 
@@ -2333,8 +2342,9 @@ def run_single(args, result) -> int:
         shutil.copy2(trace_path, captured_trace)
         captured_trace.chmod(0o600)
         trace_path = captured_trace
-        merged_trace = work_dir / f"{trace_path.stem}.memory-overlay.perfetto"
-        print("memory CSV: " + ", ".join(str(path) for path in csv_locals), flush=True)
+        merged_trace = work_dir / f"{trace_path.stem}.memory-overlay.perfetto" if csv_locals else None
+        if csv_locals:
+            print("memory CSV: " + ", ".join(str(path) for path in csv_locals), flush=True)
         print(f"original perfetto: {trace_path}", flush=True)
         current_trace = trace_path
         for index, csv_local in enumerate(csv_locals, start=1):
@@ -2411,7 +2421,7 @@ def run_single(args, result) -> int:
         "adbsync": use_adbsync,
         "run_exit": run_exit,
         "run_warning": run_warning,
-        "memory_summary": safe_native_summary(memory_summary),
+        "memory_summary": safe_native_summary(memory_summary) if memory_summary else None,
         "csv_remote": csv_remotes,
         "csv_local": [str(path) for path in csv_locals],
         "trace": str(trace_path) if trace_path else None,
@@ -2424,14 +2434,14 @@ def run_single(args, result) -> int:
         "performance_statistics_ms": timing_statistics,
         "measurement_scope": {"processes": 1, "lifecycle_calls": validation["lifecycle_count"],
                               "process_image_calls": validation["process_count"],
-                              "memory_peak": "entire process, all lifecycle calls"},
+                              "memory_peak": "entire process, all lifecycle calls" if not memory_warning else None},
         "debug_log": str(debug_log),
     }
     result.update(summary)
-    warnings = [w for w in (run_warning, merge_warning, performance_warning) if w]
+    warnings = [w for w in (run_warning, memory_warning, merge_warning, performance_warning) if w]
     warnings.append('shared build provenance unverified; no causal or output correctness claim')
     result['warnings'] = warnings
-    result['status'] = 'warning' if run_warning or merge_warning or performance_warning else 'ok'
+    result['status'] = 'warning' if run_warning or memory_warning or merge_warning or performance_warning else 'ok'
     result['validity'].update({'host': 'warning' if run_warning or performance_warning else 'ok',
                                'trace': 'warning' if merge_warning else 'ok',
                                'source_restore': 'verified' if patch_receipt.get('exact_restore') else 'failed'})
@@ -3119,8 +3129,10 @@ def compare_results(left, right, sampling_quality_tolerance=2.0):
         lv, rv = left['experiment'].get(key), right['experiment'].get(key)
         checks[key] = lv is not None and lv == rv
     checks['device'] = bool(left['device'].get('serial')) and left['device'] == right['device']
-    checks['sampling_configuration'] = (left['sampling'].get('configured_period_ms') is not None and
-        left['sampling'].get('configured_period_ms') == right['sampling'].get('configured_period_ms'))
+    left_period = left['sampling'].get('configured_period_ms')
+    right_period = right['sampling'].get('configured_period_ms')
+    checks['sampling_configuration'] = (left_period == right_period and
+        (left_period is not None or all(side['validity'].get('memory') != 'valid' for side in (left, right))))
     checks['deployment'] = all(side.get('validity', {}).get('deployment') == 'verified' for side in (left, right))
     source_identity = source_identity_evidence(left.get('source', {}), right.get('source', {}))
     left_hash, right_hash = (side.get('deployment', {}).get('sha256') for side in (left, right))
