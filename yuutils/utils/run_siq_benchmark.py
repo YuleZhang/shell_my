@@ -72,6 +72,11 @@ OUTER_LOOP_RE = re.compile(
 )
 SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+BENCHMARK_RECORD_RE = re.compile(
+    r"^(?P<timestamp>\d{8}_\d{6}_\d{6})_"
+    r"(?:(?:[0-9a-f]{4,40}|unknown)_[A-Za-z0-9_.-]+|ab)$"
+)
+BENCHMARK_RETENTION_DAYS = 7
 
 # Where the companion scripts live once this file is installed rather than run out
 # of a scripts/ directory. pip puts every script= of a distribution side by side in
@@ -115,6 +120,60 @@ MODE_NAMES = {
     1: "create_process_release x N",
     2: "create + process x N + release",
 }
+
+
+def format_size(size: int) -> str:
+    value = float(size)
+    for unit in ('B', 'KiB', 'MiB', 'GiB', 'TiB'):
+        if value < 1024 or unit == 'TiB':
+            return f'{int(value)} B' if unit == 'B' else f'{value:.1f} {unit}'
+        value /= 1024
+    raise AssertionError('unreachable')
+
+
+def benchmark_record_size(path: Path) -> int:
+    total = 0
+    for item in path.rglob('*'):
+        try:
+            if item.is_file() or item.is_symlink():
+                total += item.lstat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def cleanup_old_benchmark_records(base_work_dir: Path, now: dt.datetime | None = None) -> None:
+    """Remove only this tool's timestamped records older than seven days."""
+    if not base_work_dir.is_dir():
+        return
+    cutoff = (now or dt.datetime.now()) - dt.timedelta(days=BENCHMARK_RETENTION_DAYS)
+    removed_count = 0
+    removed_size = 0
+    for record in base_work_dir.iterdir():
+        match = BENCHMARK_RECORD_RE.fullmatch(record.name)
+        if not match or record.is_symlink() or not record.is_dir():
+            continue
+        try:
+            created_at = dt.datetime.strptime(match.group('timestamp'), '%Y%m%d_%H%M%S_%f')
+        except ValueError:
+            continue
+        if created_at >= cutoff:
+            continue
+        size = benchmark_record_size(record)
+        try:
+            shutil.rmtree(record)
+        except OSError as exc:
+            print(f'[cleanup warning] failed to remove expired benchmark record {record}: {exc}',
+                  file=sys.stderr, flush=True)
+            continue
+        removed_count += 1
+        removed_size += size
+        print(f'[cleanup] removed expired benchmark record: {record} ({format_size(size)})',
+              file=sys.stderr, flush=True)
+    if removed_count:
+        print(f'[cleanup] removed {removed_count} record(s) older than '
+              f'{BENCHMARK_RETENTION_DAYS} days; reclaimed {format_size(removed_size)}',
+              file=sys.stderr, flush=True)
 
 
 def positive_int(value: str) -> int:
@@ -3362,6 +3421,8 @@ def main(argv=None) -> int:
                     if active.exists() and json.loads(active.read_text()).get('state') != 'complete' and \
                             not finish_recovered_single(args.repo_root, active):
                         raise BenchmarkError('unfinished benchmark transaction; inspect siq-benchmark-transaction.json and recover manually')
+                    base_work_dir = (args.work_dir or args.repo_root / 'temp/native_benchmark').expanduser().resolve()
+                    cleanup_old_benchmark_records(base_work_dir)
                     if args.ab_test_commit:
                         # Fail before any stash/checkout when the selected device is unavailable.
                         git_text(args.repo_root, 'rev-parse', '--verify', '--end-of-options',
