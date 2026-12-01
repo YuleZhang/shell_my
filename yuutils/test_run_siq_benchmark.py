@@ -2,6 +2,7 @@
 """Synthetic-only regression tests; never access a real device or user repository."""
 import contextlib
 import csv
+import datetime as dt
 import importlib.util
 import io
 import json
@@ -29,6 +30,42 @@ RSS Max (getrusage): 22.00 MB
 DMA+RSS+GPU mmap Max (sampling): 22.00 MB
 Sampling Period: 5 ms
 '''
+
+
+class CleanupTest(unittest.TestCase):
+    def test_only_expired_benchmark_records_are_removed_and_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / 'native_benchmark'
+            base.mkdir()
+            old_single = base / '20261124_115959_999999_1aec70062_camera'
+            old_ab = base / '20261123_120000_000000_ab'
+            cutoff_record = base / '20261124_120000_000000_1aec70062_camera'
+            unrelated = base / '20261123_manual_notes'
+            invalid_date = base / '20261399_120000_000000_1aec70062_camera'
+            for path in (old_single, old_ab, cutoff_record, unrelated, invalid_date):
+                path.mkdir()
+            (old_single / 'run.log').write_bytes(b'x' * 2048)
+            (old_ab / 'trace.perfetto').write_bytes(b'x' * 1024)
+            outside = base / 'outside'
+            outside.mkdir()
+            linked_record = base / '20261120_120000_000000_1aec70062_link'
+            linked_record.symlink_to(outside, target_is_directory=True)
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                b.cleanup_old_benchmark_records(base, dt.datetime(2026, 12, 1, 12))
+
+            self.assertFalse(old_single.exists())
+            self.assertFalse(old_ab.exists())
+            self.assertTrue(cutoff_record.is_dir())
+            self.assertTrue(unrelated.is_dir())
+            self.assertTrue(invalid_date.is_dir())
+            self.assertTrue(linked_record.is_symlink())
+            self.assertTrue(outside.is_dir())
+            self.assertIn(str(old_single), stderr.getvalue())
+            self.assertIn(str(old_ab), stderr.getvalue())
+            self.assertIn('removed 2 record(s) older than 7 days; reclaimed 3.0 KiB',
+                          stderr.getvalue())
 
 
 class MeasurementTest(unittest.TestCase):
@@ -1442,6 +1479,29 @@ class GitFixtureTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('unfinished', json.loads(stdout.getvalue())['primary_error']['message'])
         self.assertEqual(json.loads(self.active.read_text())['state'], 'stash_pending')
+
+    def test_entry_cleanup_is_scoped_to_repo_derived_from_run_script(self):
+        script = self.repo / 'scripts/run_fixture.sh'
+        script.parent.mkdir()
+        script.write_text('#!/bin/bash\n')
+        owned = self.repo / 'temp/native_benchmark/20000101_000000_000000_deadbeef_adapter'
+        unrelated = self.base / 'other/temp/native_benchmark/20000101_000000_000000_deadbeef_adapter'
+        owned.mkdir(parents=True)
+        unrelated.mkdir(parents=True)
+        (owned / 'run.log').write_text('owned by this repo\n')
+        (unrelated / 'run.log').write_text('owned by another repo\n')
+
+        result = b.new_result()
+        result.update(status='ok', exit_code=0)
+        with mock.patch.object(b.shutil, 'which', return_value='/fixture/tool'), \
+                mock.patch.object(b, 'execute_single', return_value=result), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            code = b.main(['--json', '--run-script', str(script), '--input-dir', str(self.input),
+                           '--adapter', 'adapter'])
+
+        self.assertEqual(code, 0)
+        self.assertFalse(owned.exists())
+        self.assertTrue(unrelated.is_dir())
 
     def test_orchestrator_left_invalid_stops_right_and_restores(self):
         calls = []
