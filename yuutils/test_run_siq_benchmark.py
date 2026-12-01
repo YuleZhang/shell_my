@@ -410,6 +410,20 @@ class ComparisonTest(unittest.TestCase):
         right['sampling']['configured_period_ms'] = 16
         self.assertFalse(b.compare_results(left, right)['comparable'])
 
+    def test_both_missing_memory_keep_performance_comparable(self):
+        left, right = valid_result(10), valid_result(1)
+        for side in (left, right):
+            side['memory'] = {}
+            side['sampling'] = {}
+            side['validity']['memory'] = 'warning'
+        result = b.compare_results(left, right)
+        self.assertTrue(result['checks']['sampling_configuration'])
+        self.assertTrue(result['comparable'])
+        self.assertEqual(result['metrics'][0]['status'], 'ok')
+
+        right['validity']['memory'] = 'valid'
+        self.assertFalse(b.compare_results(left, right)['comparable'])
+
 
 class SamplingQualityTest(unittest.TestCase):
     def compare(self, sampling, tolerance=None):
@@ -1663,7 +1677,7 @@ class GitFixtureTest(unittest.TestCase):
         self.assertNotEqual(self.git(self.repo, 'rev-parse', 'refs/stash'), receipt['stash_previous'])
         self.assertEqual(receipt['original']['head'], self.current)
 
-    def fake_single(self, host_exit=0, merge_exit=1, pull_relocated=False):
+    def fake_single(self, host_exit=0, merge_exit=1, pull_relocated=False, memory=True):
         source = self.repo / 'src/projects/project/native_test/src'
         source.mkdir(parents=True)
         (source / 'main.cpp').write_text('int main() {\n    test.GeneralTestOneImage(optParam);\n}\n')
@@ -1681,8 +1695,9 @@ class GitFixtureTest(unittest.TestCase):
                 log.write_text('RAW_TRANSCRIPT_SENTINEL\n@@SIQ_BENCH_BEGIN@@ mode=2 pid=42 iteration=1\n'
                     'leave process_image 0.5ms\n@@PROCESS_IMAGE_PERFORMANCE@@: 1\n'
                     'leave process_image 1.5ms\n@@PROCESS_IMAGE_PERFORMANCE@@: 2\n'
-                    '@@SIQ_BENCH_END@@ mode=2 pid=42 iteration=1 status=0\n' + NATIVE +
-                    'close csv file: /data/local/tmp/mem_use_info_fixture_42.csv\n')
+                    '@@SIQ_BENCH_END@@ mode=2 pid=42 iteration=1 status=0\n' +
+                    (NATIVE + 'close csv file: /data/local/tmp/mem_use_info_fixture_42.csv\n'
+                     if memory else ''))
                 manifest = b.build_input_manifest(self.input)
                 Path(env['_BENCH_DEPLOYMENT']).write_text(json.dumps({'sha256': {'siq_test': '0' * 64},
                     'input_frames': 1, 'invocations': 1, 'input_remote_dir': '/fixture/input',
@@ -1833,6 +1848,24 @@ class GitFixtureTest(unittest.TestCase):
         for artifact in ('run_log', 'deployment', 'patch_receipt', 'trace'):
             value = result['artifacts'][artifact]
             self.assertEqual(value['sha256'], b.file_sha256(Path(value['path'])))
+
+    def test_missing_memory_is_warning_and_keeps_performance(self):
+        argv, logged = self.fake_single(merge_exit=0, memory=False)
+        stdout = io.StringIO()
+        with mock.patch.object(b, 'run_logged', logged), \
+                mock.patch.object(b, 'collect_device', return_value={'serial': 'fixture', 'transport_id': 1}), \
+                mock.patch.object(b.shutil, 'which', return_value='/fixture/tool'), \
+                contextlib.redirect_stdout(stdout):
+            code = b.main(argv)
+        result = json.loads(stdout.getvalue())
+        self.assertEqual(code, 0)
+        self.assertEqual(result['status'], 'warning')
+        self.assertTrue(result['measurement_valid'])
+        self.assertIsNone(result['primary_error'])
+        self.assertEqual(result['validity']['memory'], 'warning')
+        self.assertEqual(result['memory'], {})
+        self.assertEqual(result['sampling'], {})
+        self.assertIn('memory metrics unavailable; performance results retained', result['warnings'])
 
     def test_plain_output_preserves_native_and_helper_text(self):
         argv, logged = self.fake_single()
