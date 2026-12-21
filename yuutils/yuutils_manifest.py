@@ -33,6 +33,8 @@ Tool = collections.namedtuple(
 Tool.__new__.__defaults__ = (False,)
 
 TOOLS = [
+    Tool('download_ftp_data.py', 'script', 'utils/download_ftp_data.py',
+         'Download FTP files or mirror directories with runtime credentials.'),
     Tool('adb-sync', 'script', 'adb-sync',
          'Synchronize device files by checksum, with explicit mirror support.'),
     Tool('adb-channel', 'script', 'adb-channel',

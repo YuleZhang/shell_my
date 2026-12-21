@@ -10,6 +10,7 @@ import yuutils_manifest
 
 HERE = Path(__file__).resolve().parent
 NEW_TOOLS = (
+    'utils/download_ftp_data.py',
     'utils/run_siq_benchmark.py',
     'utils/process_sdk_log.py',
     'utils/scripts_merge_mpool_csv_to_perfetto.py',
