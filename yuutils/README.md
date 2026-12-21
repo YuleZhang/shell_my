@@ -38,6 +38,29 @@ GitHub Release 可作为备用下载入口：
 python3 -m pip install ./yuutils-1.5.4-py3-none-any.whl
 ```
 
+## FTP 下载
+
+`download_ftp_data.py` 下载单个文件或递归下载目录，仅使用 Python 标准库，
+不需要额外命令或依赖；运行时需要可访问的 FTP 服务（被动模式）。
+
+```bash
+download_ftp_data.py ftp://ftp.example.com/datasets/sample \
+    --user USER --password "$FTP_PASSWORD" --output-root ./data
+
+download_ftp_data.py --host ftp.example.com --port 21 \
+    --user USER --password "$FTP_PASSWORD" --remote-path /datasets/sample --list
+```
+
+主机、用户名、密码和远端路径通过参数传入；未指定用户名时使用匿名登录，
+密码默认为空。URL 可包含用户名，但密码只能通过 `--password` 传入。
+工具不保存或输出密码，也不读取凭据文件。`FTP_PASSWORD` 只是示例中的 shell
+变量，工具本身不读取该环境变量。命令行参数可能被本机进程列表查看；FTP 是明文协议。
+
+默认下载到 `./data/<远端路径的文件名或目录名>`；同名文件在下载成功后替换，
+失败时保留原文件，远端不存在的本地文件不会被删除。`--list` 仅列出直接子项，
+`--dry-run` 仅显示解析后的目标且不连接服务器、不创建文件；可配合 `--list` 使用。
+支持 `--timeout`（默认 30 秒）和 `--encoding`（默认 UTF-8）。
+
 ## SIQ benchmark 工具链
 
 1.5.0 将以下三个命令和所需 Python 依赖一起安装：

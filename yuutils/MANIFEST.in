@@ -1,5 +1,7 @@
 include LICENSE.md
 include README.md
+include utils/download_ftp_data.py
+include test_download_ftp_data.py
 include test_yuutils_release.py
 include test_run_siq_benchmark.py
 include adb-sync
