@@ -58,11 +58,13 @@ session affinity, quota snapshots, and a private SQLite usage ledger.
    codex-pool status
    codex-pool status --json
    codex-pool report
+   codex-pool report --period month
+   codex-pool report --period all --json
    ```
 
    `status` 默认按普通/备用账号分组显示剩余额度进度条、剩余/总额、绑定会话数及刷新结果；`--json` 保留机器可读输出。进度条显示额度快照，查询失败时保留的旧值标为 `STALE`，未知额度不会显示为零。查询中的账号显示尝试次数，达到上限后明确标为 `FAILED 21/21`。
 
-   `report` 按日期、账户和模型汇总 token、实扣与估算费用。`unknown_actual_cost` 大于零表示部分请求没有已确认的实扣费用，不代表免费。首次将旧的直连会话转入池中，需要通过上述入口 resume 一次；池中后续的账号切换不需要重新启动 CLI。
+   `report` 默认显示本周的模型 token 表、已知实扣、估算费用及不同模型的周/月预算比较；`--period month` 选择本月，`--period all` 选择全部记录，`--json` 包含按日期/账号/模型的账本明细。未知金额显示 `unknown`，部分金额标明请求覆盖率，不代表免费。首次将旧的直连会话转入池中，需要通过上述入口 resume 一次；池中后续的账号切换不需要重新启动 CLI。
 
 常见阻塞：找不到命令时检查安装环境及 `~/.local/bin` 是否在 `PATH`；配置文件错误时检查私有文件路径和权限；无法连接本地网关时先确认终端 A 的进程仍在；`quota_error=1` 时检查私有额度适配器，不通过反复重启触发全量查询。
 
@@ -144,6 +146,50 @@ There are three separate cost records:
 counts and account-level reconciliations separately. SQLite retains individual
 requests and snapshots for later budget analysis. It stores no prompts, tool
 arguments, response text, API keys, or upstream addresses.
+
+### Balance calibration and budget reports
+
+Set `"calibration_exclusive": true` in private configuration only when account
+spending goes exclusively through this gateway. Calibration reuses existing
+weekly and outgoing-account quota updates; it introduces no periodic polling or
+report-triggered queries. Two suitable snapshots after enabling calibration are
+needed for the first sample. Earlier ledger usage is retained but is not silently
+treated as a calibrated sample.
+
+A sample links the cumulative-used delta to the window's account, model, request
+count, input/cached-input/output tokens, currency, and time range. Cross-period
+or changed-budget windows start a new baseline. Mixed-model windows, billing
+corrections and unknown token breakdowns cannot establish
+a model price. In-flight requests block sampling. Weekly snapshots require a
+two-minute quiet interval; outgoing-account snapshots can sample immediately
+after a verified exhaustion rejection. Such rejections have no generated usage
+and are excluded from the calibration workload. Billing lag can still bias a
+sample, especially at exhaustion; zero-delta windows never establish free pricing.
+
+The report prefers explicitly configured input/cached-input/output prices. When
+those are absent, it computes a token-weighted blended rate from accepted balance
+samples in the last 30 days: `sum(CNY) / sum(input + output) * 1,000,000`.
+It displays the contributing sample IDs in JSON, sample/request counts, time
+range, and input/cache-read/cache-write/output mix. Cache-write tokens are part
+of input, never added to total tokens twice. This rate describes that observed workload;
+it does not identify independent input/output/cache prices. Calibration estimates
+never become per-request actual charges, and account deltas are not added to
+request costs.
+
+Model comparisons apply current configured prices or sampled blended rates to
+the selected period's known token workload. Weekly and monthly forecasts assume
+the same average volume per calendar day (including inactive days), using seven
+days and the current month's length respectively. Observation starts at the first
+recorded request in the selected period; at least 24 hours is required for time
+extrapolation. Week reporting begins Monday 00:00 in the gateway timezone,
+independently of the Monday 08:00 quota refresh. Unknown token breakdowns are
+excluded with visible coverage counts. Cache-write workloads can use calibrated
+blended rates; configured input/read/output tariffs alone cannot price writes.
+Changing
+models can change output length, cache hits, and reasoning usage, so these are
+budget scenarios, not guaranteed charges. Report-time estimates revalue known
+historical tokens using the current price evidence without overwriting recorded
+historical charges or estimates.
 
 ## Installation and private configuration
 

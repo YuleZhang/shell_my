@@ -121,6 +121,29 @@ class ConfigCliTests(unittest.TestCase):
                 self.assertIn("RESERVE", output.getvalue())
                 self.assertNotIn("\033", output.getvalue())
 
+    def test_report_formats_budget_and_preserves_json_without_quota_queries(self):
+        pool = Pool(self.fake)
+        self.addCleanup(pool.close)
+        data = pool.report("month")
+        for flags in ([], ["--json"]):
+            output = io.StringIO()
+            with patch("codex_pool.cli.request_local", return_value=data) as request, \
+                 contextlib.redirect_stdout(output):
+                self.assertEqual(main(["--config", str(self.path), "report", "--period", "month"] + flags), 0)
+            self.assertEqual(request.call_args[0][1], "/pool/report?period=month")
+            if flags:
+                self.assertEqual(json.loads(output.getvalue()), data)
+            else:
+                self.assertIn("USAGE & BUDGET", output.getvalue())
+                self.assertIn("No requests", output.getvalue())
+
+    def test_calibration_exclusivity_requires_explicit_boolean(self):
+        self.assertFalse(Config(self.path).calibration_exclusive)
+        self.data["calibration_exclusive"] = "true"
+        self.save()
+        with self.assertRaises(PoolError):
+            Config(self.path)
+
     def test_status_sorts_each_tier_by_balance_with_unknown_last(self):
         pool = Pool(self.fake)
         self.addCleanup(pool.close)

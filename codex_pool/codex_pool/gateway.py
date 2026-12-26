@@ -10,7 +10,7 @@ import secrets
 import threading
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, parse_qs
 
 from .config import PoolError, private_read
 from .state import Pool
@@ -142,8 +142,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path == "/pool/status":
             self.send_json(200, self.server.pool.status())
-        elif self.path == "/pool/report":
-            self.send_json(200, self.server.pool.report())
+        elif urlsplit(self.path).path == "/pool/report":
+            period = parse_qs(urlsplit(self.path).query).get("period", ["all"])[0]
+            if period not in ("week", "month", "all"):
+                self.error(400, "invalid_report_period")
+                return
+            self.send_json(200, self.server.pool.report(period))
         elif self.path == "/v1/models":
             self.send_json(200, {"object": "list", "data": [
                 {"id": self.server.config.model, "object": "model", "owned_by": "pool"}]})
@@ -222,11 +226,13 @@ class Handler(BaseHTTPRequestHandler):
                     code = error.get("code") if isinstance(error, dict) else None
                 except (ValueError, AttributeError):
                     pass
-                pool.finish(ident, "upstream_rejected_%d" % response.status)
                 if code and code in config.zero_codes:
+                    pool.finish(ident, "balance_exhausted")
                     pool.exhausted(account)
                     if retry:
                         return True
+                else:
+                    pool.finish(ident, "upstream_rejected_%d" % response.status)
                 self.error(response.status if response.status >= 400 else 502, "upstream_request_rejected")
                 return False
             content_type = response.getheader("Content-Type", "application/json")

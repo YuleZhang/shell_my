@@ -12,12 +12,14 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 from .config import PoolError, money
+from .report import budget_report
 
 
 MIN_BINDING_SECONDS = 12 * 3600
 QUOTA_TIMEOUT_SECONDS = 30
 QUOTA_MAX_ATTEMPTS = 21  # Initial query plus at most twenty retries per account.
 QUOTA_RETRY_DELAY_SECONDS = 2
+CALIBRATION_SETTLE_SECONDS = 120
 
 
 def week_boundary(now):
@@ -51,6 +53,7 @@ class Pool:
         self.query = query or (lambda account: query_quota(config, account))
         self.lock = threading.RLock()
         self.route_lock = threading.RLock()
+        self.quota_locks = {a["id"]: threading.Lock() for a in config.accounts}
         self.refresh_done = threading.Event()
         self.refresh_done.set()
         config.prepare_state()
@@ -86,7 +89,18 @@ class Pool:
             CREATE TABLE IF NOT EXISTS switches (
                 family TEXT NOT NULL, old_account TEXT NOT NULL, new_account TEXT NOT NULL,
                 at REAL NOT NULL, reason TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS calibration_anchors (
+                account TEXT PRIMARY KEY, checked REAL NOT NULL, used TEXT NOT NULL,
+                total TEXT NOT NULL, period TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS calibration_samples (
+                id INTEGER PRIMARY KEY, account TEXT NOT NULL, model TEXT,
+                start REAL NOT NULL, end REAL NOT NULL, period TEXT NOT NULL,
+                requests INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
+                cached_tokens INTEGER NOT NULL, cache_write_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL,
+                amount TEXT NOT NULL, currency TEXT NOT NULL, status TEXT NOT NULL);
         """)
+        if "cache_write_tokens" not in {r[1] for r in self.db.execute("PRAGMA table_info(calibration_samples)")}:
+            self.db.execute("ALTER TABLE calibration_samples ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0")
         with self.db:
             for account in config.accounts:
                 self.db.execute("INSERT INTO accounts(id,priority) VALUES (?,?) "
@@ -100,6 +114,11 @@ class Pool:
         self.db.close()
 
     def refresh_one(self, account, reason):
+        with self.quota_locks[account]:
+            return self._refresh_one(account, reason)
+
+    def _refresh_one(self, account, reason):
+        query_started = self.clock()
         try:
             data = self.query(account)
             total, used, remaining = (money(data[key]) for key in ("total", "used", "remaining"))
@@ -130,7 +149,53 @@ class Pool:
                                 str(remaining), period, now, int(exhausted), account))
                 if reason in ("initial", "weekly"):
                     self.db.execute("UPDATE refresh_accounts SET complete=1 WHERE account=?", (account,))
+                self._calibrate(account, query_started, now, used, total, period, reason)
             return True
+
+    def _calibrate(self, account, query_started, now, used, total, period, reason):
+        if not getattr(self.config, "calibration_exclusive", False):
+            self.db.execute("DELETE FROM calibration_anchors WHERE account=?", (account,))
+            return
+        cutoff = query_started if reason == "switch" else query_started - CALIBRATION_SETTLE_SECONDS
+        recent = self.db.execute("SELECT COUNT(*) FROM requests WHERE account=? AND "
+                                "(finished IS NULL OR finished>?)", (account, cutoff)).fetchone()[0]
+        # Keep the earlier anchor while billing may still be settling.
+        if recent:
+            return
+        anchor = self.db.execute("SELECT * FROM calibration_anchors WHERE account=?", (account,)).fetchone()
+        if anchor and anchor["period"] == period and money(anchor["total"]) == total:
+            rows = self.db.execute("SELECT * FROM requests WHERE account=? AND started>=? AND started<=? "
+                                   "AND outcome!='balance_exhausted'",
+                                   (account, anchor["checked"], now)).fetchall()
+            delta = used - money(anchor["used"])
+            if rows and delta == 0:
+                return  # A delayed bill must not create a zero-price sample.
+            if rows or delta:
+                models = {r["model"] for r in rows}
+                status = "accepted"
+                if not rows:
+                    status = "unattributed_charge"
+                elif delta < 0:
+                    status = "billing_correction"
+                elif len(models) != 1:
+                    status = "mixed_models"
+                elif any(r["outcome"] not in ("completed", "response.completed")
+                         or r["input_tokens"] is None or r["cached_tokens"] is None
+                         or r["output_tokens"] is None or r["cache_write_tokens"] is None for r in rows):
+                    status = "incomplete_usage"
+                elif not sum(r["input_tokens"] + r["output_tokens"] for r in rows):
+                    status = "no_tokens"
+                self.db.execute("INSERT INTO calibration_samples(account,model,start,end,period,requests,"
+                                "input_tokens,cached_tokens,cache_write_tokens,output_tokens,amount,currency,status) "
+                                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                                (account, next(iter(models)) if len(models) == 1 else None,
+                                 anchor["checked"], now, period, len(rows),
+                                 sum(r["input_tokens"] or 0 for r in rows),
+                                 sum(r["cached_tokens"] or 0 for r in rows),
+                                 sum(r["cache_write_tokens"] or 0 for r in rows),
+                                 sum(r["output_tokens"] or 0 for r in rows), str(delta), self.config.currency, status))
+        self.db.execute("INSERT OR REPLACE INTO calibration_anchors VALUES (?,?,?,?,?)",
+                        (account, now, str(used), str(total), period))
 
     def refresh_due(self):
         with self.lock:
@@ -293,6 +358,9 @@ class Pool:
         reasoning = count(reasoning.get("reasoning_tokens")) if isinstance(reasoning, dict) else None
         if inp is not None and cached is not None and cached > inp:
             cached = None
+        if (inp is not None and cached is not None and cache_write is not None
+                and cache_write > inp - cached):
+            cache_write = None
         if out is not None and reasoning is not None and reasoning > out:
             reasoning = None
         actual = None
@@ -335,10 +403,15 @@ class Pool:
                     "in_flight": self.db.execute("SELECT COUNT(*) FROM requests WHERE outcome='in_flight'").fetchone()[0],
                     "recent_switches": [dict(r) for r in self.db.execute("SELECT * FROM switches ORDER BY at DESC LIMIT 10")]}
 
-    def report(self):
+    def report(self, period="all"):
         with self.lock:
+            rows = [dict(r) for r in self.db.execute("SELECT * FROM requests ORDER BY started")]
+            samples = [dict(r) for r in self.db.execute("SELECT * FROM calibration_samples ORDER BY end")]
+            budget = budget_report(rows, samples, self.config.prices, self.config.currency, self.clock(), period)
             groups = {}
-            for row in self.db.execute("SELECT * FROM requests ORDER BY started"):
+            for row in rows:
+                if row["started"] < budget["period_start"]:
+                    continue
                 key = (row["account"], row["model"], dt.datetime.fromtimestamp(row["started"]).date().isoformat())
                 group = groups.setdefault(key, {"account": key[0], "model": key[1], "day": key[2],
                     "requests": 0, "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0,
@@ -357,5 +430,8 @@ class Pool:
                 for field in ("actual_cost", "estimated_cost"):
                     group[field] = str(group[field])
             return {"by_day_account_model": list(groups.values()),
-                    "account_only_reconciliations": [dict(r) for r in self.db.execute("SELECT * FROM reconciliations")],
+                    "budget": budget,
+                    "calibration_samples": [s for s in samples if s["end"] >= budget["period_start"]],
+                    "account_only_reconciliations": [dict(r) for r in self.db.execute(
+                        "SELECT * FROM reconciliations WHERE end>=?", (budget["period_start"],))],
                     "note": "Account balance deltas may include usage outside this gateway; do not add them to request costs."}

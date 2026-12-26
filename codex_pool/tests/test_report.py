@@ -1,0 +1,84 @@
+import datetime as dt
+import unittest
+from decimal import Decimal
+
+from codex_pool.report import budget_report, render_report
+
+
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        self.now = dt.datetime(2026, 1, 8, 12).timestamp()
+        self.row = {"model": "sample", "started": self.now - 2 * 86400, "outcome": "response.completed",
+                    "input_tokens": 1000, "cached_tokens": 800, "output_tokens": 100,
+                    "cache_write_tokens": 0, "actual_cost": None}
+        self.sample = {"id": 1, "model": "sample", "currency": "CNY", "status": "accepted",
+                       "start": self.now - 86400, "end": self.now, "requests": 2,
+                       "input_tokens": 1000, "cached_tokens": 800, "output_tokens": 100, "amount": "1.1"}
+
+    def report(self, rows=None, samples=None, prices=None, period="week"):
+        return budget_report(rows if rows is not None else [self.row], samples or [], prices or {},
+                             "CNY", self.now, period)
+
+    def test_unknown_cost_is_not_zero(self):
+        result = self.report()
+        self.assertIsNone(result["models"][0]["actual_cost"])
+        self.assertIsNone(result["models"][0]["estimated_cost"])
+        self.assertIsNone(result["comparisons"][0]["monthly_cost"])
+
+    def test_configured_rates_do_not_double_count_cached_tokens(self):
+        result = self.report(prices={"sample": {"input": "10", "cached_input": "1", "output": "20"}})
+        self.assertEqual(Decimal(result["models"][0]["estimated_cost"]), Decimal("0.0048"))
+        self.assertEqual(result["workload"]["input_tokens"], 1000)
+
+    def test_calibration_is_weighted_by_tokens_and_forecast_uses_observed_days(self):
+        second = dict(self.sample, id=2, input_tokens=3000, output_tokens=300, amount="6.6")
+        result = self.report(samples=[self.sample, second])
+        info = result["models"][0]["pricing"]
+        self.assertEqual(Decimal(info["blended_per_million"]), Decimal("1750"))
+        self.assertEqual(info["sample_ids"], [1, 2])
+        comparison = result["comparisons"][0]
+        self.assertEqual(Decimal(comparison["observed_workload_cost"]), Decimal("1.925"))
+        self.assertEqual(Decimal(comparison["weekly_cost"]), Decimal("6.7375"))
+        self.assertEqual(Decimal(comparison["monthly_cost"]), Decimal("29.8375"))
+        self.assertIsNone(result["models"][0]["actual_cost"])
+
+    def test_failed_stale_and_wrong_currency_samples_are_excluded(self):
+        for sample in (dict(self.sample, status="mixed_models"), dict(self.sample, currency="USD"),
+                       dict(self.sample, end=self.now - 31 * 86400)):
+            self.assertIsNone(self.report(samples=[sample])["models"][0]["estimated_cost"])
+
+    def test_partial_coverage_and_no_early_extrapolation(self):
+        valid = dict(self.row, started=self.now - 3600)
+        missing = dict(valid, input_tokens=None, output_tokens=None, cached_tokens=None)
+        result = self.report(rows=[valid, missing], samples=[self.sample])
+        self.assertEqual(result["workload"]["excluded_requests"], 1)
+        self.assertEqual(result["models"][0]["estimated_known_requests"], 1)
+        self.assertIsNone(result["comparisons"][0]["weekly_cost"])
+
+    def test_month_and_week_filter_calendar_boundaries(self):
+        old = dict(self.row, started=dt.datetime(2026, 1, 2).timestamp())
+        self.assertEqual(self.report(rows=[old])["workload"]["requests"], 0)
+        self.assertEqual(self.report(rows=[old], period="month")["workload"]["requests"], 1)
+
+    def test_unseen_model_can_be_compared_using_configured_prices(self):
+        result = self.report(prices={"alternative": {"input": "1", "cached_input": "0.5", "output": "2"}})
+        comparison = next(r for r in result["comparisons"] if r["model"] == "alternative")
+        self.assertEqual(Decimal(comparison["observed_workload_cost"]), Decimal("0.0008"))
+        output = render_report({"budget": result, "calibration_samples": []})
+        self.assertIn("CNY", output)
+        self.assertIn("unknown", output)
+        self.assertIn("alternative", output)
+
+    def test_cache_writes_are_counted_once_in_empirical_estimates(self):
+        row = dict(self.row, cache_write_tokens=100)
+        sample = dict(self.sample, cache_write_tokens=100)
+        result = self.report(rows=[row], samples=[sample])
+        self.assertEqual(result["workload"]["priceable_requests"], 1)
+        self.assertEqual(result["models"][0]["cache_write_tokens"], 100)
+        self.assertEqual(Decimal(result["models"][0]["estimated_cost"]), Decimal("1.1"))
+        result = self.report(rows=[row], prices={"sample": {"input": "1", "cached_input": "1", "output": "1"}})
+        self.assertIsNone(result["models"][0]["estimated_cost"])
+
+
+if __name__ == "__main__":
+    unittest.main()

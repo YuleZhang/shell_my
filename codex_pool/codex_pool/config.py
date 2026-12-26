@@ -109,6 +109,9 @@ class Config:
                     or not re.fullmatch(r"[A-Za-z0-9_.]+", self.cost_field)):
                 raise PoolError("actual_cost_field must be a dotted response field")
             self.prices = data.get("prices_per_million", {})
+            self.calibration_exclusive = data.get("calibration_exclusive", False)
+            if type(self.calibration_exclusive) is not bool:
+                raise PoolError("calibration_exclusive must be a boolean")
             self.zero_codes = data.get("zero_balance_codes", [])
             if not isinstance(self.zero_codes, list) or any(
                     not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,64}", code)

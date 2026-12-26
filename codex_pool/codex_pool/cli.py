@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .config import Config, PoolError, default_config, outside_checkout, private_read
 from .gateway import local_token, serve
+from .report import render_report
 
 
 def request_local(config, endpoint):
@@ -140,7 +141,9 @@ def main(argv=None):
     commands.add_parser("serve", help="Run the loopback gateway in the foreground")
     status = commands.add_parser("status", help="Show cached quota bars without quota queries")
     status.add_argument("--json", action="store_true", help="Print machine-readable cached status")
-    commands.add_parser("report", help="Print the daily account/model usage ledger as JSON")
+    report = commands.add_parser("report", help="Show model token usage, calibrated costs, and budgets")
+    report.add_argument("--period", choices=("week", "month", "all"), default="week")
+    report.add_argument("--json", action="store_true", help="Print the full ledger and budget data as JSON")
     commands.add_parser("profile", help="Create a private native Codex profile for codex -p pool")
     args = parser.parse_args(argv)
     os.umask(0o077)
@@ -149,11 +152,16 @@ def main(argv=None):
         if args.command == "serve":
             serve(config)
         elif args.command in ("status", "report"):
-            data = request_local(config, "/pool/" + args.command)
+            endpoint = "/pool/" + args.command
+            if args.command == "report":
+                endpoint += "?period=" + args.period
+            data = request_local(config, endpoint)
             if args.command == "status" and not args.json:
                 print(render_status(data, color=sys.stdout.isatty() and "NO_COLOR" not in os.environ,
                                     width=shutil.get_terminal_size((110, 24)).columns,
                                     unicode="utf" in (sys.stdout.encoding or "").lower()))
+            elif args.command == "report" and not args.json:
+                print(render_report(data))
             else:
                 print(json.dumps(data, indent=2))
         else:

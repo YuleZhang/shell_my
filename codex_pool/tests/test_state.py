@@ -271,6 +271,121 @@ class StateTests(unittest.TestCase):
         self.assertEqual(alpha["exhausted"], 1)
         self.assertEqual(alpha["quota_error"], 0)
 
+    def start_calibration(self):
+        self.config.calibration_exclusive = True
+        self.pool.refresh_due()
+        self.calls.clear()
+        self.now += 1
+
+    def calibrated_request(self, model="test-model", complete=True, written=0):
+        ident = self.pool.begin("family", "alpha", model, "/v1/responses")
+        if complete:
+            self.pool.finish(ident, "response.completed", {"usage": {"input_tokens": 1000,
+                "input_tokens_details": {"cached_tokens": 800, "cache_write_tokens": written}, "output_tokens": 100}})
+        return ident
+
+    def test_calibration_records_same_model_tokens_against_balance_delta(self):
+        self.start_calibration()
+        self.calibrated_request()
+        self.balances["alpha"].update(used="11.1", remaining="88.9")
+        self.now += 121
+        self.pool.refresh_one("alpha", "switch")
+        sample = self.pool.report()["calibration_samples"][0]
+        self.assertEqual(sample["status"], "accepted")
+        self.assertEqual(sample["amount"], "1.1")
+        self.assertEqual(sample["input_tokens"], 1000)
+        self.assertEqual(sample["cached_tokens"], 800)
+        self.assertEqual(sample["output_tokens"], 100)
+        self.assertEqual(self.calls, ["alpha"])
+        self.pool.status()
+        self.pool.report()
+        self.pool.refresh_due()
+        self.assertEqual(self.calls, ["alpha"])
+
+    def test_calibration_does_not_assign_mixed_models_or_missing_usage(self):
+        self.start_calibration()
+        self.calibrated_request("one")
+        self.calibrated_request("two")
+        self.balances["alpha"].update(used="12", remaining="88")
+        self.now += 121
+        self.pool.refresh_one("alpha", "switch")
+        self.assertEqual(self.pool.report()["calibration_samples"][0]["status"], "mixed_models")
+        self.now += 1
+        ident = self.calibrated_request(complete=False)
+        self.pool.finish(ident, "interrupted")
+        self.balances["alpha"].update(used="13", remaining="87")
+        self.now += 121
+        self.pool.refresh_one("alpha", "calibration")
+        self.assertEqual(self.pool.report()["calibration_samples"][-1]["status"], "incomplete_usage")
+
+    def test_calibration_waits_for_idle_and_delayed_bill(self):
+        self.start_calibration()
+        ident = self.calibrated_request(complete=False)
+        self.now += 1800
+        self.pool.refresh_one("alpha", "weekly")
+        self.assertEqual(self.pool.report()["calibration_samples"], [])
+        self.pool.finish(ident, "response.completed", {"usage": {"input_tokens": 100, "output_tokens": 10}})
+        self.pool.refresh_one("alpha", "weekly")
+        self.assertEqual(self.pool.report()["calibration_samples"], [])
+        self.now += 121
+        self.pool.refresh_one("alpha", "weekly")
+        self.assertEqual(self.pool.report()["calibration_samples"], [])
+        self.balances["alpha"].update(used="11", remaining="89")
+        self.now += 1800
+        self.pool.refresh_one("alpha", "weekly")
+        self.assertEqual(self.pool.report()["calibration_samples"][0]["amount"], "1")
+
+    def test_calibration_anchor_survives_failed_query_and_restart(self):
+        self.start_calibration()
+        self.calibrated_request()
+        self.balances["alpha"] = PoolError("temporary failure")
+        self.now += 121
+        self.pool.refresh_one("alpha", "switch")
+        self.pool.close()
+        self.pool = Pool(self.config, self.query, lambda: self.now)
+        self.pool.refresh_due()
+        self.assertEqual(self.calls, ["alpha"])
+        self.now += 1800
+        self.balances["alpha"] = {"total": "100", "used": "11", "remaining": "89", "period_id": "period-one", "currency": "USD"}
+        self.pool.refresh_one("alpha", "switch")
+        self.assertEqual(self.calls, ["alpha", "alpha"])
+        self.assertEqual(self.pool.report()["calibration_samples"][0]["amount"], "1")
+
+    def test_calibration_never_uses_old_period_or_shared_account(self):
+        self.start_calibration()
+        self.calibrated_request()
+        self.now += 121
+        self.balances["alpha"].update(used="1", remaining="99", period_id="new")
+        self.pool.refresh_one("alpha", "switch")
+        self.assertEqual(self.pool.report()["calibration_samples"], [])
+        self.config.calibration_exclusive = False
+        self.calls.clear()
+        self.now += 1800
+        self.calibrated_request()
+        self.now += 121
+        self.pool.refresh_one("alpha", "switch")
+        self.assertEqual(self.pool.report()["calibration_samples"], [])
+
+    def test_exhaustion_rejection_is_excluded_from_switch_calibration(self):
+        self.start_calibration()
+        self.calibrated_request()
+        rejected = self.calibrated_request(complete=False)
+        self.pool.finish(rejected, "balance_exhausted")
+        self.balances["alpha"].update(used="100", remaining="0")
+        self.pool.refresh_one("alpha", "switch")
+        sample = self.pool.report()["calibration_samples"][0]
+        self.assertEqual(sample["status"], "accepted")
+        self.assertEqual(sample["requests"], 1)
+
+    def test_balance_calibration_supports_cache_write_usage(self):
+        self.start_calibration()
+        self.calibrated_request(written=199)
+        self.balances["alpha"].update(used="11", remaining="89")
+        self.pool.refresh_one("alpha", "switch")
+        sample = self.pool.report()["calibration_samples"][0]
+        self.assertEqual(sample["status"], "accepted")
+        self.assertEqual(sample["cache_write_tokens"], 199)
+
 
 if __name__ == "__main__":
     unittest.main()

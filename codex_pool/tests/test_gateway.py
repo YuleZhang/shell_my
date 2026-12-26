@@ -122,6 +122,15 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(len(self.queries), 3)
         self.assertEqual(self.received[0][1]["Authorization"], self.received[1][1]["Authorization"])
 
+    def test_report_period_filter_is_read_only(self):
+        self.call()
+        queries = len(self.queries)
+        status, raw, _ = self.call(path="/pool/report?period=week")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(raw)["budget"]["period"], "week")
+        self.assertEqual(self.call(path="/pool/report?period=invalid")[0], 400)
+        self.assertEqual(len(self.queries), queries)
+
     def test_zero_rejection_switches_once_and_queries_only_old_account(self):
         self.mode = "zero"
         status, _, _ = self.call()
