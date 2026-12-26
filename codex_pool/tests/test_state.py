@@ -1,0 +1,276 @@
+import datetime as dt
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
+
+from codex_pool.config import PoolError
+from codex_pool.state import MIN_BINDING_SECONDS, Pool, query_quota, week_boundary
+from support import fixture
+
+
+class StateTests(unittest.TestCase):
+    def setUp(self):
+        sleeper = patch("codex_pool.state.time.sleep")
+        sleeper.start()
+        self.addCleanup(sleeper.stop)
+        self.temp, self.config, self.balances = fixture()
+        self.addCleanup(self.temp.cleanup)
+        self.now = dt.datetime(2026, 1, 5, 9).timestamp()
+        self.calls = []
+
+        def query(account):
+            self.calls.append(account)
+            value = self.balances[account]
+            if isinstance(value, Exception):
+                raise value
+            return value.copy()
+
+        self.query = query
+        self.pool = Pool(self.config, query, lambda: self.now)
+        self.addCleanup(lambda: self.pool.close())
+
+    def test_balances_new_families_and_keeps_existing_for_longer_than_twelve_hours(self):
+        self.assertEqual(self.pool.choose("one"), "alpha")
+        self.assertEqual(self.pool.choose("two"), "beta")
+        self.now += MIN_BINDING_SECONDS * 2
+        self.assertEqual(self.pool.choose("one"), "alpha")
+        self.assertEqual(len(self.calls), 3)
+
+    def test_resume_and_related_session_survive_restart(self):
+        family = self.pool.family("root-session", explicit="task")
+        account = self.pool.choose(family)
+        self.assertEqual(self.pool.family("child-session", parent="root-session"), family)
+        self.pool.close()
+        self.pool = Pool(self.config, self.query, lambda: self.now)
+        self.assertEqual(self.pool.family("root-session"), family)
+        self.assertEqual(self.pool.family("child-session"), family)
+        self.assertEqual(self.pool.choose(family), account)
+        self.assertEqual(len(self.calls), 3)
+        with self.assertRaises(PoolError):
+            self.pool.family("root-session", "different")
+
+    def test_zero_is_early_switch_exception_and_only_outgoing_account_is_queried(self):
+        self.pool.choose("one")
+        self.calls.clear()
+        self.now += 60
+        self.balances["alpha"].update(used="100", remaining="0")
+        self.pool.exhausted("alpha")
+        self.assertEqual(self.pool.choose("one"), "beta")
+        self.assertEqual(self.calls, ["alpha"])
+        self.assertEqual(self.pool.status()["recent_switches"][0]["reason"], "zero_balance")
+
+    def test_reserve_only_after_all_normals_exhausted(self):
+        self.balances["alpha"].update(used="100", remaining="0")
+        self.assertEqual(self.pool.choose("first"), "beta")
+        self.pool.exhausted("beta")
+        self.balances["beta"].update(used="100", remaining="0")
+        self.assertEqual(self.pool.choose("first"), "reserve")
+
+    def test_unknown_normal_blocks_reserve_and_failed_sweep_does_not_repeat(self):
+        self.balances["alpha"] = PoolError("synthetic failure")
+        self.balances["beta"].update(used="100", remaining="0")
+        with self.assertRaises(PoolError):
+            self.pool.choose("one")
+        with self.assertRaises(PoolError):
+            self.pool.choose("one")
+        self.pool.status()
+        self.assertEqual(self.calls.count("alpha"), 21)
+        self.assertEqual(len(self.calls), 23)
+        self.pool.close()
+        self.pool = Pool(self.config, self.query, lambda: self.now)
+        self.assertFalse(self.pool.refresh_due())
+        self.assertEqual(len(self.calls), 23)
+        alpha = next(a for a in self.pool.status()["accounts"] if a["id"] == "alpha")
+        self.assertEqual(alpha["refresh_attempts"], 21)
+        self.assertFalse(alpha["refresh_complete"])
+
+    def test_refresh_retries_only_failed_accounts_until_success(self):
+        def query(account):
+            if account == "alpha" and self.calls.count(account) < 2:
+                self.calls.append(account)
+                raise PoolError("temporary failure")
+            return self.query(account)
+
+        self.pool.query = query
+        self.assertTrue(self.pool.refresh_due())
+        self.assertEqual(self.calls.count("alpha"), 3)
+        self.assertEqual(self.calls.count("beta"), 1)
+        self.assertEqual(self.calls.count("reserve"), 1)
+        self.assertTrue(all(a["refresh_complete"] for a in self.pool.status()["accounts"]))
+        self.assertFalse(self.pool.refresh_due())
+
+    def test_restart_continues_interrupted_sweep_without_resetting_attempts(self):
+        self.pool.refresh_due()
+        with self.pool.db:
+            self.pool.db.execute("UPDATE refresh_accounts SET attempts=20,complete=0 WHERE account='alpha'")
+        self.pool.close()
+        self.balances["alpha"] = PoolError("still failing")
+        self.pool = Pool(self.config, self.query, lambda: self.now)
+        self.calls.clear()
+        self.assertTrue(self.pool.refresh_due())
+        self.assertEqual(self.calls, ["alpha"])
+        self.assertFalse(self.pool.refresh_due())
+        self.now += 7 * 86400
+        self.pool.refresh_due()
+        self.assertEqual(self.calls.count("alpha"), 22)
+
+    def test_upgrade_resumes_only_failed_accounts_in_existing_sweep(self):
+        self.pool.refresh_due()
+        with self.pool.db:
+            self.pool.db.execute("DROP TABLE refresh_accounts")
+            self.pool.db.execute("UPDATE accounts SET checked=NULL,remaining=NULL,quota_error=1 WHERE id='alpha'")
+        self.pool.close()
+        self.pool = Pool(self.config, self.query, lambda: self.now)
+        self.calls.clear()
+        self.pool.refresh_due()
+        self.assertEqual(self.calls, ["alpha"])
+        alpha = next(a for a in self.pool.status()["accounts"] if a["id"] == "alpha")
+        self.assertEqual(alpha["refresh_attempts"], 2)
+        self.assertTrue(alpha["refresh_complete"])
+
+    def test_weekly_boundary_and_first_use_after_missed_deadline(self):
+        self.pool.choose("one")
+        self.now = dt.datetime(2026, 1, 12, 7, 59).timestamp()
+        self.assertFalse(self.pool.refresh_due())
+        self.now = dt.datetime(2026, 1, 12, 8).timestamp()
+        self.assertTrue(self.pool.refresh_due())
+        self.assertFalse(self.pool.refresh_due())
+        self.now = dt.datetime(2026, 1, 21, 12).timestamp()
+        self.pool.choose("one")
+        self.assertEqual(len(self.calls), 9)
+        self.assertEqual(week_boundary(self.now), dt.datetime(2026, 1, 19, 8).timestamp())
+
+    def test_query_failure_keeps_positive_snapshot_and_binding(self):
+        self.pool.choose("one")
+        self.balances["alpha"] = PoolError("synthetic failure")
+        self.now += 7 * 86400
+        self.assertEqual(self.pool.choose("one"), "alpha")
+        account = next(a for a in self.pool.status()["accounts"] if a["id"] == "alpha")
+        self.assertEqual(account["remaining"], "90")
+        self.assertEqual(account["quota_error"], 1)
+
+    def test_usage_actual_estimate_and_reconciliation_stay_separate(self):
+        self.pool.choose("one")
+        self.config.prices = {"test-model": {"input": "2", "cached_input": "1", "output": "4"}}
+        ident = self.pool.begin("one", "alpha", "test-model", "/v1/responses")
+        self.pool.finish(ident, "completed", {"usage": {"input_tokens": 100,
+            "input_tokens_details": {"cached_tokens": 20}, "output_tokens": 50,
+            "output_tokens_details": {"reasoning_tokens": 30}, "charge": "0.01"}})
+        self.pool.finish(ident, "completed", {"usage": {"charge": "900"}})
+        self.now += 60
+        self.balances["alpha"].update(used="12", remaining="88")
+        self.pool.refresh_one("alpha", "switch")
+        report = self.pool.report()
+        row = report["by_day_account_model"][0]
+        self.assertEqual(row["input_tokens"], 100)
+        self.assertEqual(row["output_tokens"], 50)
+        self.assertEqual(row["actual_cost"], "0.01")
+        self.assertEqual(row["estimated_cost"], "0.00038")
+        self.assertEqual(report["account_only_reconciliations"][0]["actual_delta"], "2")
+
+    def test_missing_usage_is_unknown_and_reset_is_not_a_negative_charge(self):
+        self.pool.choose("one")
+        ident = self.pool.begin("one", "alpha", "test-model", "/v1/responses")
+        self.pool.finish(ident, "interrupted")
+        self.balances["alpha"].update(used="0", remaining="100", period_id="period-two")
+        self.pool.refresh_one("alpha", "weekly")
+        report = self.pool.report()
+        self.assertEqual(report["by_day_account_model"][0]["unknown_actual_cost"], 1)
+        self.assertEqual(report["by_day_account_model"][0]["unknown_usage"], 1)
+        self.assertEqual(report["account_only_reconciliations"], [])
+
+    def test_private_adapter_errors_do_not_echo_credentials(self):
+        self.config.quota_command = ["not-a-real-adapter"]
+        with patch("codex_pool.state.subprocess.run", side_effect=OSError(self.config.keys["alpha"])):
+            with self.assertRaises(PoolError) as error:
+                query_quota(self.config, "alpha")
+        self.assertNotIn(self.config.keys["alpha"], str(error.exception))
+
+    def test_concurrent_first_requests_share_one_sweep_and_spread_bindings(self):
+        with ThreadPoolExecutor(max_workers=8) as workers:
+            accounts = list(workers.map(self.pool.choose, ["family-%d" % i for i in range(20)]))
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(accounts.count("alpha"), 10)
+        self.assertEqual(accounts.count("beta"), 10)
+
+    def test_status_is_available_while_quota_adapter_is_waiting(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def query(account):
+            entered.set()
+            release.wait(5)
+            return self.balances[account].copy()
+
+        self.pool.query = query
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            future = worker.submit(self.pool.refresh_due)
+            self.assertTrue(entered.wait(2))
+            try:
+                self.assertTrue(self.pool.status()["refresh_in_progress"])
+            finally:
+                release.set()
+            self.assertTrue(future.result(timeout=2))
+
+    def test_returned_model_and_cache_write_tokens_are_recorded(self):
+        self.pool.choose("one")
+        ident = self.pool.begin("one", "alpha", "alias-model", "/v1/responses")
+        self.pool.finish(ident, "completed", {"model": "actual-model", "usage": {
+            "input_tokens": 100, "input_tokens_details": {"cache_write_tokens": 60},
+            "output_tokens": 20}})
+        row = self.pool.db.execute("SELECT * FROM requests WHERE id=?", (ident,)).fetchone()
+        self.assertEqual(row["requested_model"], "alias-model")
+        self.assertEqual(row["model"], "actual-model")
+        self.assertEqual(row["cache_write_tokens"], 60)
+        self.assertIsNone(row["estimated_cost"])
+
+    def test_child_before_parent_reserves_family_and_rejects_later_conflict(self):
+        family = self.pool.family("child", parent="root")
+        account = self.pool.choose(family)
+        self.assertEqual(self.pool.family("root"), family)
+        self.assertEqual(self.pool.choose(self.pool.family("fork", parent="root")), account)
+        with self.assertRaises(PoolError):
+            self.pool.family("root", explicit="different-family")
+        self.assertEqual(len(self.pool.status()["bindings"]), 1)
+
+    def test_group_only_requests_create_one_nonnull_alias(self):
+        for _ in range(3):
+            self.assertEqual(self.pool.family(None, explicit="group"), "group")
+        self.assertEqual(self.pool.db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 1)
+        self.assertEqual(self.pool.db.execute("SELECT COUNT(*) FROM sessions WHERE session IS NULL").fetchone()[0], 0)
+
+    def test_verified_exhaustion_survives_stale_positive_snapshot(self):
+        self.pool.choose("one")
+        self.pool.exhausted("alpha")
+        self.assertEqual(self.pool.choose("one"), "beta")
+        alpha = next(a for a in self.pool.status()["accounts"] if a["id"] == "alpha")
+        self.assertEqual(alpha["remaining"], "90")
+        self.assertEqual(alpha["exhausted"], 1)
+        self.balances["alpha"]["period_id"] = "new-period"
+        self.pool.refresh_one("alpha", "weekly")
+        alpha = next(a for a in self.pool.status()["accounts"] if a["id"] == "alpha")
+        self.assertEqual(alpha["exhausted"], 0)
+
+    def test_signed_billing_corrections_reconcile_to_snapshots(self):
+        self.pool.choose("one")
+        for used, remaining in [("20", "80"), ("15", "85")]:
+            self.balances["alpha"].update(used=used, remaining=remaining)
+            self.pool.refresh_one("alpha", "switch")
+        self.assertEqual([r["actual_delta"] for r in self.pool.report()["account_only_reconciliations"]], ["10", "-5"])
+
+    def test_refresh_wait_scales_with_number_of_adapter_waves(self):
+        self.pool.ids = {"account-%d" % i for i in range(40)}
+        self.assertEqual(self.pool.refresh_wait_seconds(), 6710)
+
+    def test_overdrawn_budget_is_exhausted_and_keeps_actual_used_amount(self):
+        self.balances["alpha"].update(used="101.25", total="100", remaining="0")
+        self.assertEqual(self.pool.choose("one"), "beta")
+        alpha = next(a for a in self.pool.status()["accounts"] if a["id"] == "alpha")
+        self.assertEqual(alpha["used"], "101.25")
+        self.assertEqual(alpha["remaining"], "0")
+        self.assertEqual(alpha["exhausted"], 1)
+        self.assertEqual(alpha["quota_error"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
