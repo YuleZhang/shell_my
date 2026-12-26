@@ -353,6 +353,66 @@ class StateTests(unittest.TestCase):
             self.assertEqual(samples[0]["amount"], "1")
         self.assertFalse(self.calls)
 
+    def test_backfill_skips_snapshot_inside_request(self):
+        self.pool.refresh_due()
+        self.now += 1
+        self.calibrated_request()
+        pending = self.calibrated_request(complete=False)
+        self.now += 1
+        self.balances["alpha"].update(used="11", remaining="89")
+        self.pool.refresh_one("alpha", "switch")
+        self.now += 1
+        self.pool.finish(pending, "completed", {"usage": {"input_tokens": 1000,
+            "input_tokens_details": {"cached_tokens": 800}, "output_tokens": 100}})
+        self.calibrated_request()
+        self.now += 1
+        self.balances["alpha"].update(used="13", remaining="87")
+        self.pool.refresh_one("alpha", "switch")
+        self.config.calibration_exclusive = True
+        self.pool.close()
+        self.pool = Pool(self.config, self.query, lambda: self.now)
+        samples = self.pool.report()["calibration_samples"]
+        self.assertEqual([(s["amount"], s["input_tokens"]) for s in samples], [("3", 3000)])
+
+    def test_success_without_usage_still_counts_for_model_attribution(self):
+        self.start_calibration()
+        self.calibrated_request()
+        self.pool.finish(self.calibrated_request("other", complete=False), "completed")
+        self.balances["alpha"].update(used="12", remaining="88")
+        self.pool.refresh_one("alpha", "switch")
+        self.assertEqual(self.pool.report()["calibration_samples"][0]["status"], "mixed_models")
+
+    def test_missing_cache_read_is_unknown(self):
+        self.start_calibration()
+        self.calibrated_request()
+        self.pool.finish(self.calibrated_request(complete=False), "completed",
+                         {"usage": {"input_tokens": 3000, "output_tokens": 100}})
+        self.balances["alpha"].update(used="12", remaining="88")
+        self.pool.refresh_one("alpha", "switch")
+        report = self.pool.report()
+        self.assertEqual(report["budget"]["workload"]["cache_hit_rate"], 0.8)
+        self.assertEqual(report["calibration_samples"][0]["anomalies"], 1)
+
+    def test_legacy_sample_recounts_anomalies(self):
+        self.start_calibration()
+        for _ in range(8):
+            self.calibrated_request()
+        for code in (402, 403, 502, 503):
+            self.pool.finish(self.calibrated_request(complete=False), "upstream_rejected_%d" % code)
+        self.balances["alpha"].update(used="12", remaining="88")
+        self.pool.refresh_one("alpha", "switch")
+        self.pool.db.executescript("""
+            CREATE TABLE legacy AS SELECT id,account,model,start,end,period,12 AS requests,
+                input_tokens,cached_tokens,cache_write_tokens,output_tokens,amount,currency,
+                'incomplete_usage' AS status FROM calibration_samples;
+            DROP TABLE calibration_samples;
+            ALTER TABLE legacy RENAME TO calibration_samples;
+        """)
+        self.pool.close()
+        self.pool = Pool(self.config, self.query, lambda: self.now)
+        sample = self.pool.report()["calibration_samples"][0]
+        self.assertEqual((sample["requests"], sample["anomalies"], sample["risk"]), (9, 1, "high"))
+
     def test_calibration_waits_for_idle_and_delayed_bill(self):
         self.start_calibration()
         ident = self.calibrated_request(complete=False)

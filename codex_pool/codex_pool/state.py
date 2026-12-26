@@ -15,6 +15,7 @@ from .config import PoolError, money
 from .report import budget_report, risk_level
 
 
+USAGE_FIELDS = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens")
 MIN_BINDING_SECONDS = 12 * 3600
 QUOTA_TIMEOUT_SECONDS = 30
 QUOTA_MAX_ATTEMPTS = 21  # Initial query plus at most twenty retries per account.
@@ -106,7 +107,13 @@ class Pool:
         if "cache_write_tokens" not in {r[1] for r in self.db.execute("PRAGMA table_info(calibration_samples)")}:
             self.db.execute("ALTER TABLE calibration_samples ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0")
         if "anomalies" not in {r[1] for r in self.db.execute("PRAGMA table_info(calibration_samples)")}:
-            self.db.execute("ALTER TABLE calibration_samples ADD COLUMN anomalies INTEGER NOT NULL DEFAULT 0")
+            with self.db:
+                self.db.execute("BEGIN")
+                self.db.execute("ALTER TABLE calibration_samples ADD COLUMN anomalies INTEGER NOT NULL DEFAULT 0")
+                for sample in self.db.execute("SELECT id,account,start,end FROM calibration_samples").fetchall():
+                    rows, _, anomalies = self._window(sample["account"], sample["start"], sample["end"])
+                    self.db.execute("UPDATE calibration_samples SET requests=?, anomalies=? WHERE id=?",
+                                    (len(rows), anomalies, sample["id"]))
         if "effort" not in {r[1] for r in self.db.execute("PRAGMA table_info(requests)")}:
             self.db.execute("ALTER TABLE requests ADD COLUMN effort TEXT")
         with self.db:
@@ -168,7 +175,9 @@ class Pool:
         if self.db.execute("SELECT 1 FROM calibration_samples WHERE account=?", (account,)).fetchone():
             return
         anchor = self.db.execute("SELECT checked FROM calibration_anchors WHERE account=?", (account,)).fetchone()
-        snapshots = self.db.execute("SELECT * FROM snapshots WHERE account=? AND currency=? AND checked<=? "
+        snapshots = self.db.execute("SELECT * FROM snapshots s WHERE account=? AND currency=? AND checked<=? "
+                                    "AND NOT EXISTS (SELECT 1 FROM requests r WHERE r.account=s.account "
+                                    "AND r.started<s.checked AND (r.finished IS NULL OR r.finished>s.checked)) "
                                     "ORDER BY checked,id", (account, self.config.currency,
                                     anchor["checked"] if anchor else self.clock())).fetchall()
         if not snapshots or (anchor and snapshots[0]["checked"] == anchor["checked"]):
@@ -201,18 +210,22 @@ class Pool:
         self.db.execute("INSERT OR REPLACE INTO calibration_anchors VALUES (?,?,?,?,?)",
                         (account, now, str(used), str(total), period))
 
-    def _sample(self, account, anchor, now, used):
+    def _window(self, account, start, end):
         rows = self.db.execute("SELECT * FROM requests WHERE account=? AND started>=? AND started<=? "
                                "AND outcome NOT IN ('balance_exhausted','upstream_rejected_402',"
                                "'upstream_rejected_403','upstream_rejected_502')",
-                               (account, anchor["checked"], now)).fetchall()
+                               (account, start, end)).fetchall()
+        known = [r for r in rows if all(r[k] is not None for k in USAGE_FIELDS)]
+        anomalies = len(rows) - sum(r["outcome"] in ("completed", "response.completed") for r in known)
+        return rows, known, anomalies
+
+    def _sample(self, account, anchor, now, used):
+        rows, known, anomalies = self._window(account, anchor["checked"], now)
         delta = used - money(anchor["used"])
         if delta == 0:
             return not rows  # Keep the earlier anchor while billing may be delayed.
-        fields = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens")
-        known = [r for r in rows if all(r[k] is not None for k in fields)]
-        anomalies = len(rows) - sum(r["outcome"] in ("completed", "response.completed") for r in known)
-        models = {r["model"] for r in known if r["input_tokens"] + r["output_tokens"]}
+        models = {r["model"] for r in rows if r["outcome"] in ("completed", "response.completed")
+                  or r["input_tokens"] or r["output_tokens"]}
         status = "accepted"
         if not rows:
             status = "unattributed_charge"
@@ -222,14 +235,14 @@ class Pool:
             status = "incomplete_usage"
         elif len(models) > 1:
             status = "mixed_models"
-        elif not models:
+        elif not any(r["input_tokens"] or r["output_tokens"] for r in known):
             status = "no_tokens"
         self.db.execute("INSERT INTO calibration_samples(account,model,start,end,period,requests,"
                         "input_tokens,cached_tokens,cache_write_tokens,output_tokens,amount,currency,status,anomalies) "
                         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                         (account, next(iter(models)) if len(models) == 1 else None,
                          anchor["checked"], now, anchor["period"], len(rows),
-                         *(sum(r[k] for r in known) for k in fields), str(delta),
+                         *(sum(r[k] for r in known) for k in USAGE_FIELDS), str(delta),
                          self.config.currency, status, anomalies))
         return True
 
@@ -397,12 +410,11 @@ class Pool:
         cached = usage.get("input_tokens_details") or {}
         reasoning = usage.get("output_tokens_details") or {}
         cache_write = count(cached.get("cache_write_tokens", 0)) if isinstance(cached, dict) and inp is not None else None
-        cached = count(cached.get("cached_tokens", 0)) if isinstance(cached, dict) and inp is not None else None
+        cached = count(cached.get("cached_tokens")) if isinstance(cached, dict) and inp is not None else None
         reasoning = count(reasoning.get("reasoning_tokens")) if isinstance(reasoning, dict) else None
         if inp is not None and cached is not None and cached > inp:
             cached = None
-        if (inp is not None and cached is not None and cache_write is not None
-                and cache_write > inp - cached):
+        if inp is not None and cache_write is not None and cache_write > inp - (cached or 0):
             cache_write = None
         if out is not None and reasoning is not None and reasoning > out:
             reasoning = None
