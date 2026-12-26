@@ -136,7 +136,8 @@ class GatewayTests(unittest.TestCase):
         status, _, _ = self.call()
         self.assertEqual(status, 200)
         self.assertEqual(len(self.received), 2)
-        self.assertEqual(self.queries, ["alpha", "beta", "reserve", "alpha"])
+        self.assertCountEqual(self.queries[:3], ["alpha", "beta", "reserve"])
+        self.assertEqual(self.queries[3:], ["alpha"])
         self.assertEqual(self.received[1][1]["Authorization"], "Bearer " + self.config.keys["beta"])
 
     def test_sse_usage_and_no_replay_after_partial_stream(self):

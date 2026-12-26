@@ -64,7 +64,15 @@ session affinity, quota snapshots, and a private SQLite usage ledger.
 
    `status` 默认按普通/备用账号分组显示剩余额度进度条、剩余/总额、绑定会话数及刷新结果；`--json` 保留机器可读输出。进度条显示额度快照，查询失败时保留的旧值标为 `STALE`，未知额度不会显示为零。查询中的账号显示尝试次数，达到上限后明确标为 `FAILED 21/21`。
 
-   `report` 默认显示本周的模型 token 表、已知实扣、估算费用及不同模型的周/月预算比较；`--period month` 选择本月，`--period all` 选择全部记录，`--json` 包含按日期/账号/模型的账本明细。未知金额显示 `unknown`，部分金额标明请求覆盖率，不代表免费。首次将旧的直连会话转入池中，需要通过上述入口 resume 一次；池中后续的账号切换不需要重新启动 CLI。
+   `report` 默认显示本周的模型 token 表、已知实扣、估算费用及不同模型的周/月预算比较；`--period month` 选择本月，`--period all` 选择全部记录，`--json` 包含按日期/账号/模型的账本明细。未知金额显示 `unknown`，部分金额标明请求覆盖率，不代表免费。池中后续的账号切换不需要重新启动 CLI。
+
+### 沿用已有 profile 和历史会话
+
+Codex 0.178.0 禁止在 resume 时更换历史会话的 provider ID。已有直连会话不能直接通过使用 `codex_pool` provider 的 `pool` profile 恢复。可以保留原 profile 名称及 `model_provider`，在该 profile 内覆盖原 provider 的 `base_url` 为本地网关地址，同时替换成本地访问令牌，并使用 `wire_api = "responses"`、`requires_openai_auth = false`、`supports_websockets = false`、`request_max_retries = 0`、`stream_max_retries = 0`。这些私有字段可从生成的 pool profile 复制，provider 表名改为原 ID；不要将真实令牌写入命令行或仓库。
+
+这样仍使用 `codex -p <原profile> resume <会话ID>`，后续请求会统一通过网关记账，不需要修改历史会话文件。接入前明确旧会话应绑定哪个账号，导入绑定时保留 parent/fork 的会话族关系和已有绑定。已有的 `codex_pool` 会话继续使用 pool profile；历史直连消耗不会自动补入账本。配置更改需要重新启动相应客户端才能生效。
+
+账号绑定不导入历史会话的累计 token 或费用。每条账本记录只使用经过网关的新请求及其响应 usage；恢复后若新请求重新发送历史上下文，上游本次计入的输入和缓存读取 token 属于该次请求的开销，不能只按新输入的文字长度记账。
 
 常见阻塞：找不到命令时检查安装环境及 `~/.local/bin` 是否在 `PATH`；配置文件错误时检查私有文件路径和权限；无法连接本地网关时先确认终端 A 的进程仍在；`quota_error=1` 时检查私有额度适配器，不通过反复重启触发全量查询。
 
