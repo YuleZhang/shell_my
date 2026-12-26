@@ -118,6 +118,26 @@ class ReportTests(unittest.TestCase):
         self.assertIn("1 条请求用量不完整", output)
         self.assertNotIn("sample tokens", output)
 
+    def test_summary_only_counts_successful_requests(self):
+        rows = [dict(self.row, effort="medium"),
+                dict(self.row, outcome="response.failed", effort="high", actual_cost="1"),
+                dict(self.row, outcome="interrupted", model="other"),
+                dict(self.row, outcome="in_flight", model="pending")]
+        result = self.report(rows=rows, samples=[self.sample])
+        self.assertEqual(len(result["models"]), 1)
+        model = result["models"][0]
+        self.assertEqual(model["efforts"], {"medium": 1})
+        self.assertEqual(model["requests"], 1)
+        self.assertIsNone(model["actual_cost"])
+        self.assertEqual(result["workload"]["input_tokens"], 1000)
+        self.assertEqual(result["workload"]["failed_requests"], 2)
+        self.assertEqual(result["workload"]["in_flight"], 1)
+        output = render_report({"budget": result, "calibration_samples": []})
+        self.assertIn("总 token", output)
+        self.assertNotIn("本期折算", output)
+        self.assertIn("异常 2", output)
+        self.assertNotIn("用量不完整", output)
+
     def test_report_distinguishes_failure_origins_without_changing_coverage(self):
         rows = [dict(self.row, outcome=outcome, input_tokens=None, output_tokens=None)
                 for outcome in ("interrupted", "upstream_timeout", "client_disconnected", "upstream_rejected_403")]

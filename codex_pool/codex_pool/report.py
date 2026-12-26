@@ -25,7 +25,10 @@ def budget_report(rows, samples, prices, currency, now, period):
     else:
         raise ValueError("Unknown report period")
     selected = [r for r in rows if start <= r["started"] <= now]
-    observed_start = min((r["started"] for r in selected), default=now)
+    completed = [r for r in selected if r["outcome"] in ("completed", "response.completed")]
+    failures = Counter(r["outcome"] for r in selected if r["outcome"] not in
+                       ("completed", "response.completed", "in_flight"))
+    observed_start = min((r["started"] for r in completed), default=now)
     days = Decimal(str(max(0, now - observed_start))) / 86400
     calibrated = {}
     for sample in samples:
@@ -80,18 +83,16 @@ def budget_report(rows, samples, prices, currency, now, period):
 
     groups = {}
     valid = []
-    for row in selected:
+    for row in completed:
         group = groups.setdefault(row["model"], {"model": row["model"], "requests": 0,
             "input_tokens": 0, "cached_tokens": 0, "cache_write_tokens": 0, "output_tokens": 0, "unknown_usage": 0,
             "actual_cost": Decimal(0), "actual_known_requests": 0,
             "estimated_cost": Decimal(0), "estimated_known_requests": 0,
-            "failed_requests": 0, "in_flight": 0, "efforts": Counter(), "cache_input": 0, "pricing": price_info(row["model"])})
+            "efforts": Counter(), "cache_input": 0, "pricing": price_info(row["model"])})
         group["requests"] += 1
         group["efforts"][row.get("effort") or "unknown"] += 1
         if row["cached_tokens"] is not None:
             group["cache_input"] += row["input_tokens"] or 0
-        group["in_flight"] += int(row["outcome"] == "in_flight")
-        group["failed_requests"] += int(row["outcome"] not in ("in_flight", "completed", "response.completed"))
         known = row["input_tokens"] is not None and row["output_tokens"] is not None
         group["unknown_usage"] += int(not known)
         for field in ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens"):
@@ -128,13 +129,15 @@ def budget_report(rows, samples, prices, currency, now, period):
     return {"currency": currency, "period": period, "period_start": start, "as_of": now,
             "provisional": 0 < days < 1, "observed_start": observed_start, "observed_days": str(days),
             "models": sorted(groups.values(), key=lambda g: -(g["input_tokens"] + g["output_tokens"])),
-            "workload": {"requests": len(selected), "priceable_requests": len(valid),
+            "workload": {"requests": len(selected), "successful_requests": len(completed),
+                         "failed_requests": sum(failures.values()),
+                         "in_flight": len(selected) - len(completed) - sum(failures.values()),
+                         "priceable_requests": len(valid),
                          "cache_hit_rate": cache_read / cache_input if cache_input else None,
                          "excluded_requests": len(selected) - len(valid),
                          "input_tokens": inp, "cached_tokens": cached, "cache_write_tokens": written, "output_tokens": out},
             "comparisons": comparisons,
-            "failure_reasons": dict(Counter(r["outcome"] for r in selected if r["outcome"] not in
-                                            ("in_flight", "completed", "response.completed"))),
+            "failure_reasons": dict(failures),
             "assumptions": ["Estimated costs revalue known usage at current configured rates or calibration from the last 30 days; historical ledger charges are unchanged.",
                 "Calibration is an aggregate balance delta, not a per-request actual charge. Its blended rate assumes the sample's input/cache-read/cache-write/output mix; billing lag can bias it.",
                 "Forecasts assume the same daily token volume, including inactive calendar days, and are provisional below 24 hours.",
@@ -192,12 +195,14 @@ def render_report(data):
     days = Decimal(budget["observed_days"])
     observed = "%.1f 小时" % (days * 24) if days < 1 else "%.1f 天" % days
     total = sum(r["input_tokens"] + r["output_tokens"] for r in models)
-    requests = budget["workload"]["requests"]
+    workload = budget["workload"]
+    requests = workload["successful_requests"]
     lines = ["CODEX POOL · %s · %s · 观测 %s" % (period, currency, observed),
-             table(["请求", "已记录 token", "失败", "进行中", "用量完整"], [[str(requests), tokens(total),
-                 str(sum(r["failed_requests"] for r in models)), str(sum(r["in_flight"] for r in models)),
-                 "%d/%d" % (budget["workload"]["priceable_requests"], requests)]], range(5)),
-             "", "模型用量与费用（%s）" % currency]
+             "全部请求 %d · 成功 %d · 异常 %d · 进行中 %d · 成功请求用量完整 %d/%d" %
+             (workload["requests"], requests, workload["failed_requests"], workload["in_flight"],
+              workload["priceable_requests"], requests),
+             "", "模型用量与费用（全池成功请求，%s）" % currency]
+
     def percent(rate):
         return "—" if rate is None else "%.2f%%" % (100 * rate)
 
@@ -207,21 +212,22 @@ def render_report(data):
         usage.append([label(row["model"]), efforts, row["requests"],
             *(tokens(row[k]) if row["unknown_usage"] < row["requests"] else "—"
               for k in ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens")),
+            tokens(row["input_tokens"] + row["output_tokens"]) if row["unknown_usage"] < row["requests"] else "—",
             percent(row["cache_hit_rate"]),
             money_cell(row["actual_cost"], row["actual_known_requests"], row["requests"]),
             money_cell(row["estimated_cost"], row["estimated_known_requests"], row["requests"])])
     if models:
         totals = ["合计", "", requests, *(tokens(sum(r[k] for r in models))
                     for k in ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens"))]
-        totals.append(percent(budget["workload"]["cache_hit_rate"]))
+        totals.extend([tokens(total), percent(workload["cache_hit_rate"])])
         for field, count in (("actual_cost", "actual_known_requests"), ("estimated_cost", "estimated_known_requests")):
             covered = sum(r[count] for r in models)
             value = sum((Decimal(r[field] or "0") for r in models), Decimal(0)) if covered else None
             totals.append(money_cell(value, covered, requests))
         usage.append(totals)
-        lines.append(table(["模型", "Effort", "请求", "输入", "缓存读", "缓存写", "输出", "缓存命中率", "实扣", "估算"], usage, range(2, 10)))
+        lines.append(table(["模型", "Effort", "成功", "输入", "缓存读", "缓存写", "输出", "总 token", "缓存命中率", "实扣", "本期估算"], usage, range(2, 11)))
     else:
-        lines.append(table(["状态"], [["本期暂无请求"]]))
+        lines.append(table(["状态"], [["本期暂无成功请求" if workload["requests"] else "本期暂无请求"]]))
 
     priced = [r for r in budget["comparisons"] if r["pricing"]["source"] != "unknown"]
     calibration = []
@@ -235,7 +241,7 @@ def render_report(data):
         calibration.append([label(row["model"]), tokens(info["input_tokens"] + info["output_tokens"]),
                             percent(info["cache_hit_rate"]), money_cell(info["amount"]), anomaly, risk])
     if calibration:
-        lines.extend(["", "余额校准（近 30 天，%s）" % currency,
+        lines.extend(["", "余额校准样本（近 30 天，%s，已计入对应期间用量）" % currency,
                       table(["模型", "样本用量", "缓存命中率", "消费增量", "异常请求", "风险"],
                             calibration, (1, 2, 3, 4)),
                       "异常率低于 10% 为低风险。402/403/502 和额度耗尽拒绝已排除，网关外消费可能抬高单价。"])
@@ -249,7 +255,11 @@ def render_report(data):
             unit = money_cell(info["blended_per_million"]) if info["source"] == "balance_calibration" else "分项计价"
             rows.append([label(row["model"]), unit, money_cell(row["observed_workload_cost"]),
                          money_cell(row["weekly_cost"]), money_cell(row["monthly_cost"]), source])
-        lines.append(table(["模型", "综合/百万token", "本期折算", "预计每周", "预计每月", "价格依据"], rows, (1, 2, 3, 4)))
+        headers = ["模型", "综合/百万token", "本期折算", "预计每周", "预计每月", "价格依据"]
+        if len(models) == len(priced) == 1 and models[0]["model"] == priced[0]["model"]:
+            headers.pop(2)
+            rows[0].pop(2)
+        lines.append(table(headers, rows, range(1, len(headers) - 1)))
     else:
         lines.append(table(["状态", "原因"], [["暂不能估算", "尚无可用单价或有效 CNY 校准样本" if currency == "CNY"
                                              else "尚无可用单价或有效校准样本"]]))
@@ -259,7 +269,7 @@ def render_report(data):
         notices.append("另有 %d 个模型缺少价格，未参与对比" % unknown)
     if budget["provisional"] and any(r["weekly_cost"] is not None for r in priced):
         notices.append("观测不足 24 小时，周/月为临时预测，按当前用量速率外推")
-    excluded = budget["workload"]["excluded_requests"]
+    excluded = requests - workload["priceable_requests"]
     if excluded:
         notices.append("%d 条请求用量不完整，未纳入预算" % excluded)
     rejected = sum(s["status"] != "accepted" for s in data["calibration_samples"])

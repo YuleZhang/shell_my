@@ -57,6 +57,7 @@ class NativeCliTests(unittest.TestCase):
                          {"Bearer " + fixture.config.keys["alpha"]})
         usage = fixture.pool.report()["by_day_account_model"][0]
         self.assertEqual(usage["requests"], 2)
+        self.assertEqual(fixture.pool.report()["budget"]["models"][0]["efforts"], {"medium": 2})
         self.assertEqual(usage["input_tokens"], 20)
         self.assertEqual(usage["output_tokens"], 10)
         self.assertEqual(len(fixture.pool.status()["bindings"]), 1)

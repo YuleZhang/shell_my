@@ -64,7 +64,7 @@ session affinity, quota snapshots, and a private SQLite usage ledger.
 
    `status` 默认按普通/备用账号分组显示剩余额度进度条、剩余/总额、绑定会话数及刷新结果；`--json` 保留机器可读输出。进度条显示额度快照，查询失败时保留的旧值标为 `STALE`，未知额度不会显示为零。查询中的账号显示尝试次数，达到上限后明确标为 `FAILED 21/21`。
 
-   `report` 默认以总览、模型用量与费用表、预算对比表显示本周数据；`--period month` 选择本月，`--period all` 选择全部记录。Token 使用 K/M/B 缩写，未知金额显示 `—`，部分费用标记 `*`，不代表免费；`--json` 保留完整数值、请求覆盖率、按日期/账号/模型的账本和校准明细。池中后续的账号切换不需要重新启动 CLI。
+   `report` 默认汇总本周全池成功请求的用量和费用。异常与进行中请求单独计数，原始账本保留所有请求。本期估算按各模型的可定价用量计算，余额校准样本用于推算单价，不重复加到本期费用中；`--period month` 选择本月，`--period all` 选择全部记录。Token 使用 K/M/B 缩写，未知金额显示 `—`，部分费用标记 `*`，不代表免费；`--json` 保留完整数值、请求覆盖率、按日期/账号/模型的账本和校准明细。池中后续的账号切换不需要重新启动 CLI。
 
 ### 沿用已有 profile 和历史会话
 
@@ -202,7 +202,7 @@ Model comparisons apply current configured prices or sampled blended rates to
 the selected period's known token workload. Weekly and monthly forecasts assume
 the same average volume per calendar day (including inactive days), using seven
 days and the current month's length respectively. Observation starts at the first
-recorded request in the selected period; forecasts below 24 hours are provisional.
+successful request in the selected period; forecasts below 24 hours are provisional.
 A zero-length observation has no forecast. Week reporting begins Monday 00:00 in the gateway timezone,
 independently of the Monday 08:00 quota refresh. Unknown token breakdowns are
 excluded with visible coverage counts. Cache-write workloads can use calibrated
