@@ -122,6 +122,15 @@ not followed. Server-side `previous_response_id` requests are rejected because
 they can depend on the original credential. The native profile requests HTTP Responses
 with websocket support disabled.
 
+For StepGo, set `"zero_balance_codes": ["40005"]` in the private configuration.
+HTTP 402 with numeric or string code 40005, or the explicit message beginning
+`API Key quota has been exhausted.`, marks the account exhausted. A generic
+402 alone does not trigger a switch. The report counts rejected attempts and
+binding switches separately. It shows the latest ten switches and failure
+categories. JSON includes all switches in the selected period under `switches`
+and counts under `budget.failure_reasons`. Historical HTTP rejections keep
+their original classifications.
+
 An explicit upstream rejection with a configured zero-balance code allows at
 most one retry before any response is sent downstream. A partially streamed or
 ambiguously timed-out request is never replayed by the gateway. Credential

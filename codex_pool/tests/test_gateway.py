@@ -3,9 +3,10 @@ import json
 import secrets
 import threading
 import unittest
+from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from codex_pool.gateway import Events, Gateway, identity, local_token
+from codex_pool.gateway import Events, Gateway, Handler, identity, local_token
 from codex_pool.state import Pool
 from support import fixture
 
@@ -35,10 +36,12 @@ class GatewayTests(unittest.TestCase):
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 case.received.append((self.path, dict(self.headers), raw))
-                if case.mode == "zero" and len(case.received) == 1:
+                if case.mode == "quota" or (case.mode in ("zero", "once") and len(case.received) == 1):
                     case.balances["alpha"].update(used="100", remaining="0")
                     body = json.dumps({"error": {"code": "balance_empty"}}).encode()
-                    self.send_response(429)
+                    if case.mode in ("quota", "once"):
+                        body = json.dumps({"error": {"code": 40005}}).encode()
+                    self.send_response(429 if case.mode == "zero" else 402)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
                     self.wfile.write(body)
@@ -122,6 +125,84 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(len(self.queries), 3)
         self.assertEqual(self.received[0][1]["Authorization"], self.received[1][1]["Authorization"])
 
+    def test_diagnostics_record_phase_without_raw_exception_or_credentials(self):
+        closed = threading.Event()
+        secret = self.config.keys["alpha"]
+
+        class FailingConnection:
+            def request(self, *args, **kwargs):
+                raise TimeoutError(secret)
+
+            def close(self):
+                closed.set()
+
+        self.gateway.connection = lambda config: FailingConnection()
+        status, _, _ = self.call()
+        self.assertEqual(status, 502)
+        self.assertTrue(closed.wait(2))
+        rows = self.pool.report()["request_diagnostics"]
+        self.assertEqual(rows[0]["phase"], "upstream_send")
+        self.assertEqual(rows[0]["exception_type"], "TimeoutError")
+        self.assertEqual(rows[0]["received_bytes"], 0)
+        self.assertNotIn(secret, json.dumps(rows))
+        self.assertEqual(rows[0]["outcome"], "upstream_timeout")
+
+    def test_terminal_usage_is_saved_without_waiting_for_transport_eof(self):
+        closed = threading.Event()
+        read_count = []
+
+        def read(size):
+            read_count.append(size)
+            if len(read_count) > 1:
+                raise http.client.IncompleteRead(b"")
+            return b'data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":3}}}\n\n'
+
+        response = SimpleNamespace(status=200, getheader=lambda *args: "text/event-stream", read1=read)
+        self.gateway.connection = lambda config: SimpleNamespace(request=lambda *a, **kw: None,
+            getresponse=lambda: response, close=closed.set)
+        self.assertEqual(self.call()[0], 200)
+        self.assertTrue(closed.wait(2))
+        row = self.pool.db.execute('SELECT * FROM requests').fetchone()
+        self.assertEqual(row["outcome"], "response.completed")
+        self.assertEqual(row["input_tokens"], 7)
+        self.assertEqual(len(read_count), 1)
+
+    def test_client_disconnect_retains_usage_already_received(self):
+        closed = threading.Event()
+
+        class DisconnectingHandler(Handler):
+            def setup(self):
+                super().setup()
+                stream = self.wfile
+
+                class Writer:
+                    def write(self, data):
+                        if data.startswith(b"data:"):
+                            raise BrokenPipeError(32, "synthetic disconnect")
+                        return stream.write(data)
+
+                    def __getattr__(self, name):
+                        return getattr(stream, name)
+
+                self.wfile = Writer()
+
+        self.gateway.RequestHandlerClass = DisconnectingHandler
+        for terminal in (False, True):
+            closed.clear()
+            content = (b'data: {"type":"response.completed","response":{"usage":{"input_tokens":7,"output_tokens":3}}}\n\n'
+                       if terminal else b'data: {"type":"response.created"}\n\n')
+            response = SimpleNamespace(status=200, getheader=lambda *args: "text/event-stream", read1=lambda n: content)
+            self.gateway.connection = lambda config: SimpleNamespace(request=lambda *a, **kw: None,
+                getresponse=lambda: response, close=closed.set)
+            self.assertEqual(self.call()[0], 200)
+            self.assertTrue(closed.wait(2))
+            row = self.pool.db.execute('SELECT * FROM requests ORDER BY started DESC LIMIT 1').fetchone()
+            self.assertEqual(row["outcome"], "response.completed" if terminal else "client_disconnected")
+            self.assertEqual(row["input_tokens"], 7 if terminal else None)
+            diagnostic = self.pool.db.execute('SELECT * FROM request_diagnostics WHERE request_id=?', (row["id"],)).fetchone()
+            self.assertEqual(diagnostic["phase"], "downstream_write")
+            self.assertEqual(diagnostic["exception_type"], "BrokenPipeError")
+
     def test_report_period_filter_is_read_only(self):
         self.call()
         queries = len(self.queries)
@@ -139,6 +220,45 @@ class GatewayTests(unittest.TestCase):
         self.assertCountEqual(self.queries[:3], ["alpha", "beta", "reserve"])
         self.assertEqual(self.queries[3:], ["alpha"])
         self.assertEqual(self.received[1][1]["Authorization"], "Bearer " + self.config.keys["beta"])
+
+    def test_402_retries_only_for_configured_quota_code(self):
+        self.mode = "once"
+        self.assertEqual(self.call()[0], 402)
+        self.assertEqual(len(self.received), 1)
+        self.assertEqual(self.pool.report()["switches"], [])
+        self.received.clear()
+        self.config.zero_codes = ["40005"]
+        self.assertEqual(self.call()[0], 200)
+        self.assertEqual(len(self.received), 2)
+        self.assertEqual(self.queries[3:], ["alpha"])
+        self.assertEqual(self.pool.report()["switches"][0]["new_account"], "beta")
+
+    def test_quota_rejections_stop_after_one_retry_and_report_switch(self):
+        from codex_pool.report import render_report
+        self.config.zero_codes = ["40005"]
+        self.mode = "quota"
+        status, body, _ = self.call()
+        self.assertEqual(status, 402)
+        self.assertEqual(json.loads(body)["error"]["code"], "balance_exhausted")
+        self.assertEqual(len(self.received), 2)
+        self.assertEqual(self.queries[3:], ["alpha", "beta"])
+        report = self.pool.report()
+        self.assertEqual(report["budget"]["failure_reasons"], {"balance_exhausted": 2})
+        self.assertEqual([(r["old_account"], r["new_account"]) for r in report["switches"]],
+                         [("alpha", "beta")])
+        self.assertIn("额度耗尽拒绝 2 次，账户切换 1 次", render_report(report))
+
+    def test_confirmed_quota_error_formats(self):
+        from codex_pool.gateway import quota_rejected
+        for raw in (b'{"error":{"code":"40005"}}', b'{"code":40005}',
+                    b'{"error":{"message":"API Key quota has been exhausted. | Used 101 of 100"}}',
+                    b'API Key quota has been exhausted. [code=40005]'):
+            self.assertTrue(quota_rejected(402, raw, ["40005"]))
+            self.assertFalse(quota_rejected(402, raw, []))
+            for status in (401, 403, 429, 500):
+                self.assertFalse(quota_rejected(status, raw, ["40005"]))
+        for raw in (b'Payment Required', b'{"error":{"code":40006}}', b'[]', b'{"error":null}'):
+            self.assertFalse(quota_rejected(402, raw, ["40005"]))
 
     def test_sse_usage_and_no_replay_after_partial_stream(self):
         self.mode = "sse"

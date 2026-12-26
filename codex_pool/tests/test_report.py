@@ -107,6 +107,16 @@ class ReportTests(unittest.TestCase):
         self.assertIn("1 条请求用量不完整", output)
         self.assertNotIn("sample tokens", output)
 
+    def test_report_distinguishes_failure_origins_without_changing_coverage(self):
+        rows = [dict(self.row, outcome=outcome, input_tokens=None, output_tokens=None)
+                for outcome in ("interrupted", "upstream_timeout", "client_disconnected", "upstream_rejected_403")]
+        result = self.report(rows=rows)
+        self.assertEqual(result["workload"]["excluded_requests"], 4)
+        self.assertEqual(result["failure_reasons"]["upstream_timeout"], 1)
+        output = render_report({"budget": result, "calibration_samples": []})
+        for text in ("未完成请求分类", "历史中断", "上游超时", "客户端连接断开", "上游 HTTP 403"):
+            self.assertIn(text, output)
+
 
 if __name__ == "__main__":
     unittest.main()

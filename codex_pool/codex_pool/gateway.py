@@ -20,6 +20,20 @@ MAX_BODY = 64 * 1024 * 1024
 MAX_EVENT = 16 * 1024 * 1024
 
 
+def quota_rejected(status, raw, codes):
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        payload = raw.decode("utf-8", "replace")
+    error = payload.get("error", payload) if isinstance(payload, dict) else payload
+    code = error.get("code") if isinstance(error, dict) else None
+    if isinstance(code, (str, int)) and str(code) in codes:
+        return str(code) != "40005" or status == 402
+    message = error.get("message") if isinstance(error, dict) else error
+    return (status == 402 and "40005" in codes and isinstance(message, str)
+            and message.strip().startswith("API Key quota has been exhausted."))
+
+
 def identity(payload, headers):
     metadata = payload.get("client_metadata") or {}
     if not isinstance(metadata, dict):
@@ -48,6 +62,8 @@ class Events:
         self.buffer = b""
         self.response = None
         self.outcome = "stream_incomplete"
+        self.count = 0
+        self.last_type = None
 
     def feed(self, chunk):
         self.buffer += chunk
@@ -62,6 +78,15 @@ class Events:
                 event = json.loads(data, parse_float=Decimal)
             except (ValueError, UnicodeError):
                 continue
+            self.count += 1
+            kind = event.get("type") if isinstance(event, dict) else None
+            self.last_type = kind if kind in {
+                "response.created", "response.in_progress", "response.output_item.added",
+                "response.output_item.done", "response.content_part.added", "response.content_part.done",
+                "response.output_text.delta", "response.output_text.done", "response.function_call_arguments.delta",
+                "response.function_call_arguments.done", "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.done", "response.completed", "response.incomplete",
+                "response.failed", "error"} else "other"
             if isinstance(event, dict) and event.get("type") in (
                     "response.completed", "response.incomplete", "response.failed"):
                 self.response = event.get("response")
@@ -201,6 +226,7 @@ class Handler(BaseHTTPRequestHandler):
         connection = self.server.connection(config)
         started = False
         events = Events()
+        phase, failure, status, received = "connect", None, None, 0
         try:
             # Forward protocol metadata; replace all credentials and transport headers.
             headers = {key: value for key, value in self.headers.items()
@@ -216,29 +242,30 @@ class Handler(BaseHTTPRequestHandler):
                             "Content-Type": "application/json", "Accept-Encoding": "identity"})
             base_path = urlsplit(config.upstream).path.rstrip("/")
             target = base_path + self.path[len("/v1"):]
+            phase = "upstream_send"
             connection.request("POST", target, body=body, headers=headers)
+            phase = "upstream_headers"
             response = connection.getresponse()
+            status = response.status
+            phase = "upstream_read"
             if response.status >= 300:
                 raw = response.read(65536)
-                code = None
-                try:
-                    error = json.loads(raw).get("error", {})
-                    code = error.get("code") if isinstance(error, dict) else None
-                except (ValueError, AttributeError):
-                    pass
-                if code and code in config.zero_codes:
+                if quota_rejected(response.status, raw, config.zero_codes):
                     pool.finish(ident, "balance_exhausted")
                     pool.exhausted(account)
                     if retry:
                         return True
+                    pool.refresh_one(account, "switch")
+                    self.error(response.status, "balance_exhausted")
                 else:
                     pool.finish(ident, "upstream_rejected_%d" % response.status)
-                self.error(response.status if response.status >= 400 else 502, "upstream_request_rejected")
+                    self.error(response.status if response.status >= 400 else 502, "upstream_request_rejected")
                 return False
             content_type = response.getheader("Content-Type", "application/json")
             streaming = content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
             if not streaming:
                 raw = response.read(MAX_BODY + 1)
+                received = len(raw)
                 if len(raw) > MAX_BODY:
                     raise PoolError("Response too large")
                 try:
@@ -246,6 +273,7 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     result = None
                 pool.finish(ident, "completed" if isinstance(result, dict) else "invalid_response", result)
+                phase = "downstream_write"
                 self.send_response(response.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
@@ -254,6 +282,7 @@ class Handler(BaseHTTPRequestHandler):
                 started = True
                 self.wfile.write(raw)
             else:
+                phase = "downstream_write"
                 self.send_response(response.status)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
@@ -261,20 +290,31 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 started = True
                 while True:
+                    phase = "upstream_read"
                     chunk = response.read1(65536)
                     if not chunk:
                         break
                     events.feed(chunk)
+                    received += len(chunk)
+                    phase = "downstream_write"
                     self.wfile.write(chunk)
                     self.wfile.flush()
+                    if events.response is not None:
+                        break
                 pool.finish(ident, events.outcome, events.response)
             self.close_connection = True
-        except (OSError, http.client.HTTPException, PoolError):
-            pool.finish(ident, "interrupted", events.response)
+        except (OSError, http.client.HTTPException, PoolError) as error:
+            failure = error
+            outcome = (events.outcome if events.response is not None else
+                       "client_disconnected" if phase == "downstream_write" else
+                       "upstream_timeout" if isinstance(error, TimeoutError) else
+                       "upstream_transport_error" if phase.startswith("upstream_") else "gateway_error")
+            pool.finish(ident, outcome, events.response)
             if not started:
                 self.error(502, "upstream_transport_failure_not_replayed")
             self.close_connection = True
         finally:
+            pool.diagnose(ident, phase, failure, status, received, events)
             connection.close()
         return False
 

@@ -3,6 +3,7 @@
 import calendar
 import datetime as dt
 import unicodedata
+from collections import Counter
 from decimal import Decimal
 
 
@@ -114,6 +115,8 @@ def budget_report(rows, samples, prices, currency, now, period):
                          "excluded_requests": len(selected) - len(valid),
                          "input_tokens": inp, "cached_tokens": cached, "cache_write_tokens": written, "output_tokens": out},
             "comparisons": comparisons,
+            "failure_reasons": dict(Counter(r["outcome"] for r in selected if r["outcome"] not in
+                                            ("in_flight", "completed", "response.completed"))),
             "assumptions": ["Estimated costs revalue known usage at current configured rates or calibration from the last 30 days; historical ledger charges are unchanged.",
                 "Calibration is an aggregate balance delta, not a per-request actual charge. Its blended rate assumes the sample's input/cache-read/cache-write/output mix; billing lag can bias it.",
                 "Forecasts assume the same daily token volume, including inactive calendar days, and require at least 24 hours of observations.",
@@ -225,6 +228,23 @@ def render_report(data):
         notices.append("%d 个校准窗口未通过校验" % rejected)
     if notices:
         lines.append("提示：" + "；".join(notices) + "。")
+    reasons = budget.get("failure_reasons", {})
+    switches = data.get("switches", [])
+    lines.extend(["", "额度耗尽拒绝 %d 次，账户切换 %d 次" %
+                  (reasons.get("balance_exhausted", 0), len(switches))])
+    if switches:
+        lines.append(table(["最近切换（最多 10 条）", "原账户", "新账户"],
+            [[dt.datetime.fromtimestamp(r["at"]).strftime("%Y-%m-%d %H:%M:%S"),
+              label(r["old_account"]), label(r["new_account"])] for r in switches[:10]]))
+    if reasons:
+        names = {"interrupted": "历史中断（未记录断开位置）", "client_disconnected": "客户端连接断开",
+                 "upstream_timeout": "上游超时", "upstream_transport_error": "上游传输错误",
+                 "gateway_error": "网关处理错误", "stream_incomplete": "上游缺少结束事件",
+                 "balance_exhausted": "额度耗尽拒绝", "response.failed": "上游生成失败",
+                 "response.incomplete": "上游生成不完整"}
+        lines.extend(["", "未完成请求分类", table(["原因", "请求"],
+            [[names.get(reason, "上游 HTTP " + reason[len("upstream_rejected_"):] if reason.startswith("upstream_rejected_")
+                        else label(reason)), count] for reason, count in sorted(reasons.items(), key=lambda r: -r[1])], (1,))])
     lines.extend(["", "— 表示未知，不是 0；* 表示部分费用。输入已包含缓存读/写，勿重复相加。",
                   "K/M/B 为千/百万/十亿 token。预算受缓存比例、计费延迟和日均用量影响。",
                   "完整数值、覆盖率与校准明细：codex-pool report --period %s --json（只读，不查询额度）。" % budget["period"]])

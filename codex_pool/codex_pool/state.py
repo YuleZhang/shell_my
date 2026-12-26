@@ -89,6 +89,10 @@ class Pool:
             CREATE TABLE IF NOT EXISTS switches (
                 family TEXT NOT NULL, old_account TEXT NOT NULL, new_account TEXT NOT NULL,
                 at REAL NOT NULL, reason TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS request_diagnostics (
+                request_id TEXT PRIMARY KEY, phase TEXT NOT NULL, exception_type TEXT,
+                errno INTEGER, upstream_status INTEGER, received_bytes INTEGER NOT NULL,
+                event_count INTEGER NOT NULL, terminal_event TEXT, last_event TEXT);
             CREATE TABLE IF NOT EXISTS calibration_anchors (
                 account TEXT PRIMARY KEY, checked REAL NOT NULL, used TEXT NOT NULL,
                 total TEXT NOT NULL, period TEXT NOT NULL);
@@ -342,6 +346,13 @@ class Pool:
                             model, model, endpoint, self.config.currency))
         return ident
 
+    def diagnose(self, ident, phase, error, status, received, events):
+        with self.lock, self.db:
+            self.db.execute("INSERT OR REPLACE INTO request_diagnostics VALUES (?,?,?,?,?,?,?,?,?)",
+                            (ident, phase, type(error).__name__ if error else None,
+                             getattr(error, "errno", None), status, received, events.count,
+                             events.outcome if events.response is not None else None, events.last_type))
+
     def finish(self, ident, outcome, response=None):
         response = response if isinstance(response, dict) else {}
         usage = response.get("usage")
@@ -431,6 +442,13 @@ class Pool:
                     group[field] = str(group[field])
             return {"by_day_account_model": list(groups.values()),
                     "budget": budget,
+                    "switches": [dict(r) for r in self.db.execute(
+                        "SELECT old_account,new_account,at,reason FROM switches WHERE at>=? ORDER BY at DESC",
+                        (budget["period_start"],))],
+                    "request_diagnostics": [dict(r) for r in self.db.execute(
+                        "SELECT d.*,r.account,r.model,r.outcome,r.started FROM request_diagnostics d "
+                        "JOIN requests r ON r.id=d.request_id WHERE r.started>=? ORDER BY r.started",
+                        (budget["period_start"],))],
                     "calibration_samples": [s for s in samples if s["end"] >= budget["period_start"]],
                     "account_only_reconciliations": [dict(r) for r in self.db.execute(
                         "SELECT * FROM reconciliations WHERE end>=?", (budget["period_start"],))],
