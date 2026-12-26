@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 from .config import PoolError, money
-from .report import budget_report
+from .report import budget_report, risk_level
 
 
 MIN_BINDING_SECONDS = 12 * 3600
@@ -105,6 +105,10 @@ class Pool:
         """)
         if "cache_write_tokens" not in {r[1] for r in self.db.execute("PRAGMA table_info(calibration_samples)")}:
             self.db.execute("ALTER TABLE calibration_samples ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0")
+        if "anomalies" not in {r[1] for r in self.db.execute("PRAGMA table_info(calibration_samples)")}:
+            self.db.execute("ALTER TABLE calibration_samples ADD COLUMN anomalies INTEGER NOT NULL DEFAULT 0")
+        if "effort" not in {r[1] for r in self.db.execute("PRAGMA table_info(requests)")}:
+            self.db.execute("ALTER TABLE requests ADD COLUMN effort TEXT")
         with self.db:
             for account in config.accounts:
                 self.db.execute("INSERT INTO accounts(id,priority) VALUES (?,?) "
@@ -112,6 +116,9 @@ class Pool:
                                 (account["id"], account.get("priority", "normal")))
             self.db.execute("UPDATE requests SET outcome='interrupted', finished=? "
                             "WHERE outcome='in_flight'", (clock(),))
+            if getattr(config, "calibration_exclusive", False):
+                for account in config.accounts:
+                    self._backfill(account["id"])
         self.ids = {account["id"] for account in config.accounts}
 
     def close(self):
@@ -156,6 +163,27 @@ class Pool:
                 self._calibrate(account, query_started, now, used, total, period, reason)
             return True
 
+    def _backfill(self, account):
+        # Bootstrap only unpriced history, never overlap a live calibration window.
+        if self.db.execute("SELECT 1 FROM calibration_samples WHERE account=?", (account,)).fetchone():
+            return
+        anchor = self.db.execute("SELECT checked FROM calibration_anchors WHERE account=?", (account,)).fetchone()
+        snapshots = self.db.execute("SELECT * FROM snapshots WHERE account=? AND currency=? AND checked<=? "
+                                    "ORDER BY checked,id", (account, self.config.currency,
+                                    anchor["checked"] if anchor else self.clock())).fetchall()
+        if not snapshots or (anchor and snapshots[0]["checked"] == anchor["checked"]):
+            return
+        start = snapshots[0]
+        for end in snapshots[1:]:
+            if start["period"] == end["period"] and money(start["total"]) == money(end["total"]):
+                if money(start["used"]) == money(end["used"]):
+                    continue
+                self._sample(account, start, end["checked"], money(end["used"]))
+            start = end
+        if not anchor:
+            self.db.execute("INSERT INTO calibration_anchors VALUES (?,?,?,?,?)",
+                            (account, start["checked"], start["used"], start["total"], start["period"]))
+
     def _calibrate(self, account, query_started, now, used, total, period, reason):
         if not getattr(self.config, "calibration_exclusive", False):
             self.db.execute("DELETE FROM calibration_anchors WHERE account=?", (account,))
@@ -168,38 +196,42 @@ class Pool:
             return
         anchor = self.db.execute("SELECT * FROM calibration_anchors WHERE account=?", (account,)).fetchone()
         if anchor and anchor["period"] == period and money(anchor["total"]) == total:
-            rows = self.db.execute("SELECT * FROM requests WHERE account=? AND started>=? AND started<=? "
-                                   "AND outcome!='balance_exhausted'",
-                                   (account, anchor["checked"], now)).fetchall()
-            delta = used - money(anchor["used"])
-            if rows and delta == 0:
-                return  # A delayed bill must not create a zero-price sample.
-            if rows or delta:
-                models = {r["model"] for r in rows}
-                status = "accepted"
-                if not rows:
-                    status = "unattributed_charge"
-                elif delta < 0:
-                    status = "billing_correction"
-                elif len(models) != 1:
-                    status = "mixed_models"
-                elif any(r["outcome"] not in ("completed", "response.completed")
-                         or r["input_tokens"] is None or r["cached_tokens"] is None
-                         or r["output_tokens"] is None or r["cache_write_tokens"] is None for r in rows):
-                    status = "incomplete_usage"
-                elif not sum(r["input_tokens"] + r["output_tokens"] for r in rows):
-                    status = "no_tokens"
-                self.db.execute("INSERT INTO calibration_samples(account,model,start,end,period,requests,"
-                                "input_tokens,cached_tokens,cache_write_tokens,output_tokens,amount,currency,status) "
-                                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                                (account, next(iter(models)) if len(models) == 1 else None,
-                                 anchor["checked"], now, period, len(rows),
-                                 sum(r["input_tokens"] or 0 for r in rows),
-                                 sum(r["cached_tokens"] or 0 for r in rows),
-                                 sum(r["cache_write_tokens"] or 0 for r in rows),
-                                 sum(r["output_tokens"] or 0 for r in rows), str(delta), self.config.currency, status))
+            if not self._sample(account, anchor, now, used):
+                return
         self.db.execute("INSERT OR REPLACE INTO calibration_anchors VALUES (?,?,?,?,?)",
                         (account, now, str(used), str(total), period))
+
+    def _sample(self, account, anchor, now, used):
+        rows = self.db.execute("SELECT * FROM requests WHERE account=? AND started>=? AND started<=? "
+                               "AND outcome NOT IN ('balance_exhausted','upstream_rejected_402',"
+                               "'upstream_rejected_403','upstream_rejected_502')",
+                               (account, anchor["checked"], now)).fetchall()
+        delta = used - money(anchor["used"])
+        if delta == 0:
+            return not rows  # Keep the earlier anchor while billing may be delayed.
+        fields = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens")
+        known = [r for r in rows if all(r[k] is not None for k in fields)]
+        anomalies = len(rows) - sum(r["outcome"] in ("completed", "response.completed") for r in known)
+        models = {r["model"] for r in known if r["input_tokens"] + r["output_tokens"]}
+        status = "accepted"
+        if not rows:
+            status = "unattributed_charge"
+        elif delta < 0:
+            status = "billing_correction"
+        elif any(r["finished"] is None or r["finished"] > now for r in rows) or not known:
+            status = "incomplete_usage"
+        elif len(models) > 1:
+            status = "mixed_models"
+        elif not models:
+            status = "no_tokens"
+        self.db.execute("INSERT INTO calibration_samples(account,model,start,end,period,requests,"
+                        "input_tokens,cached_tokens,cache_write_tokens,output_tokens,amount,currency,status,anomalies) "
+                        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (account, next(iter(models)) if len(models) == 1 else None,
+                         anchor["checked"], now, anchor["period"], len(rows),
+                         *(sum(r[k] for r in known) for k in fields), str(delta),
+                         self.config.currency, status, anomalies))
+        return True
 
     def refresh_due(self):
         with self.lock:
@@ -338,12 +370,12 @@ class Pool:
         with self.lock, self.db:
             self.db.execute("UPDATE accounts SET exhausted=1 WHERE id=?", (account,))
 
-    def begin(self, family, account, model, endpoint):
+    def begin(self, family, account, model, endpoint, effort=None):
         ident = uuid.uuid4().hex
         with self.lock, self.db:
-            self.db.execute("INSERT INTO requests(id,started,family,account,model,requested_model,endpoint,outcome,currency) "
-                            "VALUES (?,?,?,?,?,?,?,'in_flight',?)", (ident, self.clock(), family, account,
-                            model, model, endpoint, self.config.currency))
+            self.db.execute("INSERT INTO requests(id,started,family,account,model,requested_model,endpoint,outcome,currency,effort) "
+                            "VALUES (?,?,?,?,?,?,?,'in_flight',?,?)", (ident, self.clock(), family, account,
+                            model, model, endpoint, self.config.currency, effort))
         return ident
 
     def diagnose(self, ident, phase, error, status, received, events):
@@ -418,6 +450,8 @@ class Pool:
         with self.lock:
             rows = [dict(r) for r in self.db.execute("SELECT * FROM requests ORDER BY started")]
             samples = [dict(r) for r in self.db.execute("SELECT * FROM calibration_samples ORDER BY end")]
+            for sample in samples:
+                sample["risk"] = risk_level(sample["anomalies"], sample["requests"])
             budget = budget_report(rows, samples, self.config.prices, self.config.currency, self.clock(), period)
             groups = {}
             for row in rows:

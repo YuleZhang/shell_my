@@ -318,6 +318,41 @@ class StateTests(unittest.TestCase):
         self.pool.refresh_one("alpha", "calibration")
         self.assertEqual(self.pool.report()["calibration_samples"][-1]["status"], "incomplete_usage")
 
+    def test_anomaly_threshold_keeps_both_risk_levels_priceable(self):
+        self.start_calibration()
+        for count, outcome, risk in [(9, "upstream_rejected_503", "high"), (10, "interrupted", "low")]:
+            for _ in range(count):
+                self.calibrated_request()
+            for status in ("upstream_rejected_402", "upstream_rejected_403", "upstream_rejected_502", outcome):
+                self.pool.finish(self.calibrated_request("other", complete=False), status)
+            self.now += 121
+            self.balances["alpha"].update(used=str(count + 2), remaining=str(98 - count))
+            self.pool.refresh_one("alpha", "switch")
+            sample = self.pool.report()["calibration_samples"][-1]
+            self.assertEqual(sample["status"], "accepted")
+            self.assertEqual(sample["risk"], risk)
+            self.assertEqual(sample["anomalies"], 1)
+            self.assertEqual(sample["requests"], count + 1)
+            self.assertEqual(sample["input_tokens"], count * 1000)
+            self.now += 1
+
+    def test_backfill_uses_prior_snapshot_once_without_new_queries(self):
+        self.pool.refresh_due()
+        self.now += 1
+        self.calibrated_request()
+        self.now += 121
+        self.balances["alpha"].update(used="11", remaining="89")
+        self.pool.refresh_one("alpha", "recovery")
+        self.calls.clear()
+        self.config.calibration_exclusive = True
+        for _ in range(2):
+            self.pool.close()
+            self.pool = Pool(self.config, self.query, lambda: self.now)
+            samples = self.pool.report()["calibration_samples"]
+            self.assertEqual(len(samples), 1)
+            self.assertEqual(samples[0]["amount"], "1")
+        self.assertFalse(self.calls)
+
     def test_calibration_waits_for_idle_and_delayed_bill(self):
         self.start_calibration()
         ident = self.calibrated_request(complete=False)

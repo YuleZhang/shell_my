@@ -106,6 +106,12 @@ class GatewayTests(unittest.TestCase):
         conn.close()
         return status, body, raw
 
+    def test_effort_is_reported_only_for_recognized_values(self):
+        for effort in ("medium", "high", "arbitrary"):
+            self.assertEqual(self.call(payload={"model": "test-model", "reasoning": {"effort": effort}})[0], 200)
+        self.assertEqual(self.pool.report()["budget"]["models"][0]["efforts"],
+                         {"medium": 1, "high": 1, "unknown": 1})
+
     def test_json_proxy_replaces_auth_and_keeps_body_out_of_database(self):
         status, body, raw = self.call()
         self.assertEqual(status, 200)

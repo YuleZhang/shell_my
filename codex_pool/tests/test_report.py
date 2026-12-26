@@ -48,13 +48,24 @@ class ReportTests(unittest.TestCase):
                        dict(self.sample, end=self.now - 31 * 86400)):
             self.assertIsNone(self.report(samples=[sample])["models"][0]["estimated_cost"])
 
-    def test_partial_coverage_and_no_early_extrapolation(self):
+    def test_partial_coverage_and_provisional_forecast(self):
         valid = dict(self.row, started=self.now - 3600)
         missing = dict(valid, input_tokens=None, output_tokens=None, cached_tokens=None)
         result = self.report(rows=[valid, missing], samples=[self.sample])
         self.assertEqual(result["workload"]["excluded_requests"], 1)
         self.assertEqual(result["models"][0]["estimated_known_requests"], 1)
-        self.assertIsNone(result["comparisons"][0]["weekly_cost"])
+        self.assertEqual(Decimal(result["comparisons"][0]["weekly_cost"]), Decimal("184.8"))
+        self.assertTrue(result["provisional"])
+        self.assertEqual(result["workload"]["cache_hit_rate"], 0.8)
+        self.assertIn("临时预测", render_report({"budget": result, "calibration_samples": []}))
+        zero = self.report(rows=[dict(valid, started=self.now, input_tokens=0, cached_tokens=0)], samples=[self.sample])
+        self.assertIsNone(zero["comparisons"][0]["weekly_cost"])
+        self.assertIsNone(zero["models"][0]["cache_hit_rate"])
+
+    def test_cache_rate_is_weighted_by_input(self):
+        result = self.report(rows=[self.row, dict(self.row, input_tokens=3000, cached_tokens=0)])
+        self.assertEqual(result["models"][0]["cache_hit_rate"], 0.2)
+        self.assertIn("20.00%", render_report({"budget": result, "calibration_samples": []}))
 
     def test_month_and_week_filter_calendar_boundaries(self):
         old = dict(self.row, started=dt.datetime(2026, 1, 2).timestamp())

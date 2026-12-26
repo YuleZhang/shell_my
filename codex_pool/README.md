@@ -169,19 +169,24 @@ arguments, response text, API keys, or upstream addresses.
 Set `"calibration_exclusive": true` in private configuration only when account
 spending goes exclusively through this gateway. Calibration reuses existing
 weekly and outgoing-account quota updates; it introduces no periodic polling or
-report-triggered queries. Two suitable snapshots after enabling calibration are
-needed for the first sample. Earlier ledger usage is retained but is not silently
-treated as a calibrated sample.
+report-triggered queries. With this option enabled, startup backfills accounts
+without samples from historical snapshots up to the first live anchor. Verify
+that the historical window also had exclusive use. Direct usage can inflate
+the inferred rate. Backfill does not change request charges.
 
-A sample links the cumulative-used delta to the window's account, model, request
-count, input/cached-input/output tokens, currency, and time range. Cross-period
-or changed-budget windows start a new baseline. Mixed-model windows, billing
-corrections and unknown token breakdowns cannot establish
-a model price. In-flight requests block sampling. Weekly snapshots require a
-two-minute quiet interval; outgoing-account snapshots can sample immediately
-after a verified exhaustion rejection. Such rejections have no generated usage
-and are excluded from the calibration workload. Billing lag can still bias a
-sample, especially at exhaustion; zero-delta windows never establish free pricing.
+Only same-period, same-budget positive deltas with usable tokens for one model
+establish prices. A zero delta can reflect delayed billing. Live calibration waits
+for in-flight requests and two quiet minutes except at a switch. Exhaustion and
+HTTP 402/403/502 rejections are excluded from calibration. Among the remaining
+requests, failures (including 503 and interruptions) or missing token details
+count once each as anomalies. Only complete token breakdowns supply tokens.
+Below 10% is low risk. At 10% or above the sample is high risk and still
+contributes to the estimated price. The model risk uses pooled counts.
+
+Cache hit rate is total cache reads divided by input tokens with known cache
+counts. Zero input displays as unknown. The gateway records recognized reasoning
+efforts on new requests. JSON includes counts by effort, and pricing remains
+model-wide. Historical rows without effort are marked unknown.
 
 The report prefers explicitly configured input/cached-input/output prices. When
 those are absent, it computes a token-weighted blended rate from accepted balance
@@ -197,8 +202,8 @@ Model comparisons apply current configured prices or sampled blended rates to
 the selected period's known token workload. Weekly and monthly forecasts assume
 the same average volume per calendar day (including inactive days), using seven
 days and the current month's length respectively. Observation starts at the first
-recorded request in the selected period; at least 24 hours is required for time
-extrapolation. Week reporting begins Monday 00:00 in the gateway timezone,
+recorded request in the selected period; forecasts below 24 hours are provisional.
+A zero-length observation has no forecast. Week reporting begins Monday 00:00 in the gateway timezone,
 independently of the Monday 08:00 quota refresh. Unknown token breakdowns are
 excluded with visible coverage counts. Cache-write workloads can use calibrated
 blended rates; configured input/read/output tariffs alone cannot price writes.

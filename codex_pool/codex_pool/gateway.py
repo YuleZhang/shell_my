@@ -199,6 +199,10 @@ class Handler(BaseHTTPRequestHandler):
             model = payload.get("model")
             if not isinstance(model, str) or not model or len(model) > 256:
                 raise ValueError
+            reasoning = payload.get("reasoning")
+            effort = reasoning.get("effort") if isinstance(reasoning, dict) else None
+            if effort not in ("none", "minimal", "low", "medium", "high", "xhigh"):
+                effort = None
             # HTTP requests must carry context; server-side references bind credentials.
             if payload.get("previous_response_id"):
                 self.error(400, "server_side_response_references_not_supported")
@@ -211,7 +215,7 @@ class Handler(BaseHTTPRequestHandler):
             family = pool.family(session, group, parent)
             for attempt in range(2):
                 account = pool.choose(family)
-                if not self.relay(body, family, account, model, retry=attempt == 0):
+                if not self.relay(body, family, account, model, effort, retry=attempt == 0):
                     return
         except PoolError:
             self.error(503, "pool_unavailable_check_status")
@@ -220,9 +224,9 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException):
             self.close_connection = True
 
-    def relay(self, body, family, account, model, retry):
+    def relay(self, body, family, account, model, effort, retry):
         pool, config = self.server.pool, self.server.config
-        ident = pool.begin(family, account, model, self.path)
+        ident = pool.begin(family, account, model, self.path, effort)
         connection = self.server.connection(config)
         started = False
         events = Events()
