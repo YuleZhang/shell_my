@@ -134,8 +134,8 @@ class ConfigCliTests(unittest.TestCase):
             if flags:
                 self.assertEqual(json.loads(output.getvalue()), data)
             else:
-                self.assertIn("USAGE & BUDGET", output.getvalue())
-                self.assertIn("No requests", output.getvalue())
+                self.assertIn("模型用量与费用", output.getvalue())
+                self.assertIn("本期暂无请求", output.getvalue())
 
     def test_calibration_exclusivity_requires_explicit_boolean(self):
         self.assertFalse(Config(self.path).calibration_exclusive)

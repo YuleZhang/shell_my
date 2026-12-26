@@ -2,6 +2,7 @@
 
 import calendar
 import datetime as dt
+import unicodedata
 from decimal import Decimal
 
 
@@ -121,55 +122,110 @@ def budget_report(rows, samples, prices, currency, now, period):
 
 def render_report(data):
     budget = data["budget"]
+    models = budget["models"]
     currency = budget["currency"]
 
-    def amount(value):
-        return "unknown" if value is None else format(Decimal(value), ",.4f")
+    def cells(value):
+        return sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+                   for c in value)
 
-    def label(value):
-        return "".join(c if c.isprintable() else "?" for c in value)[:28]
+    def label(value, limit=24):
+        value = "".join(c if c.isprintable() else " " for c in str(value))
+        if cells(value) <= limit:
+            return value
+        while cells(value) > limit - 1:
+            value = value[:-1]
+        return value + "…"
 
-    lines = ["CODEX POOL / USAGE & BUDGET / " + currency,
-             "%s  |  %.2f observed calendar days  |  %d requests, %d excluded from budgets" % (
-                 budget["period"].upper(), float(budget["observed_days"]), budget["workload"]["requests"],
-                 budget["workload"]["excluded_requests"]), "",
-             "MODEL                         INPUT (uncached / cached)       OUTPUT     ACTUAL       ESTIMATE"]
-    for row in budget["models"]:
-        lines.append("%-28s %12s / %-12s %10s  %11s  %11s" % (label(row["model"]),
-            format(row["input_tokens"] - row["cached_tokens"], ","), format(row["cached_tokens"], ","),
-            format(row["output_tokens"], ","), amount(row["actual_cost"]), amount(row["estimated_cost"])))
-        lines.append("  requests %d | actual coverage %d/%d | estimate coverage %d/%d | failed %d | in flight %d" % (
-            row["requests"], row["actual_known_requests"], row["requests"],
-            row["estimated_known_requests"], row["requests"], row["failed_requests"], row["in_flight"]))
-        lines.append("  cache-write tokens: %s (included in uncached input)" % format(row["cache_write_tokens"], ","))
-    lines.append("Known total tokens: %s (input %s, including cached %s; output %s)" % tuple(
-        format(n, ",") for n in (
-            sum(r["input_tokens"] + r["output_tokens"] for r in budget["models"]),
-            sum(r["input_tokens"] for r in budget["models"]),
-            sum(r["cached_tokens"] for r in budget["models"]),
-            sum(r["output_tokens"] for r in budget["models"]))))
-    lines.extend(["", "SAME OBSERVED TOKEN VOLUME / MODEL COMPARISON",
-                  "MODEL                           OBSERVED          WEEK         MONTH   PRICE SOURCE"])
-    for row in budget["comparisons"]:
-        info = row["pricing"]
-        lines.append("%-28s %12s  %12s  %12s   %s" % (label(row["model"]), amount(row["observed_workload_cost"]),
-            amount(row["weekly_cost"]), amount(row["monthly_cost"]), info["source"]))
-        if info["source"] == "balance_calibration":
-            lines.append("  %s %s / 1M tokens | %d windows, %d requests | sample tokens input/cache-read/cache-write/output: %s/%s/%s/%s" % (
-                amount(info["blended_per_million"]), currency, info["samples"], info["requests"],
-                info["input_tokens"], info["cached_tokens"], info["cache_write_tokens"], info["output_tokens"]))
-        elif info["source"] == "configured_rates":
-            lines.append("  %s / 1M tokens, input/cache/output: %s/%s/%s" % (
-                currency, *(info["per_million"][key] for key in ("input", "cached_input", "output"))))
-    samples = data["calibration_samples"]
-    lines.extend(["", "CALIBRATION / %d accepted windows, %d excluded windows in selected period" % (
-        sum(s["status"] == "accepted" for s in samples), sum(s["status"] != "accepted" for s in samples))])
-    for sample in samples[-10:]:
-        lines.append("  %s / %s | %s %s | %s" % (sample["account"], label(sample["model"] or "mixed/unknown"),
-                     amount(sample["amount"]), currency, sample["status"]))
-    if not budget["models"]:
-        lines.append("No requests in this period.")
-    if Decimal(budget["observed_days"]) < 1:
-        lines.append("Week/month forecast unavailable: less than 24 hours of observations.")
-    lines.extend(["", *budget["assumptions"], "Read-only report; no quota queries. Unknown costs are not zero."])
+    def table(headers, rows, numeric=()):
+        values = [headers] + [[str(v) for v in row] for row in rows]
+        widths = [max(cells(row[i]) for row in values) for i in range(len(headers))]
+
+        def border(left, middle, right):
+            return left + middle.join("─" * (n + 2) for n in widths) + right
+
+        def row_line(row):
+            parts = []
+            for i, value in enumerate(row):
+                pad = " " * (widths[i] - cells(value))
+                parts.append(" " + (pad + value if i in numeric else value + pad) + " ")
+            return "│" + "│".join(parts) + "│"
+
+        return "\n".join([border("┌", "┬", "┐"), row_line(headers), border("├", "┼", "┤"),
+                          *(row_line(row) for row in values[1:]), border("└", "┴", "┘")])
+
+    def tokens(value):
+        for scale, suffix in ((10**9, "B"), (10**6, "M"), (10**3, "K")):
+            if value >= scale:
+                return ("%.2f" % (value / scale)).rstrip("0").rstrip(".") + suffix
+        return str(value)
+
+    def money_cell(value, covered=None, count=None):
+        if value is None:
+            return "—"
+        amount = Decimal(value)
+        text = "<0.0001" if 0 < amount < Decimal("0.0001") else format(amount, ",.4f")
+        return text + ("*" if covered is not None and covered < count else "")
+
+    period = {"week": "本周", "month": "本月", "all": "全部"}[budget["period"]]
+    days = Decimal(budget["observed_days"])
+    observed = "%.1f 小时" % (days * 24) if days < 1 else "%.1f 天" % days
+    total = sum(r["input_tokens"] + r["output_tokens"] for r in models)
+    requests = budget["workload"]["requests"]
+    lines = ["CODEX POOL · %s · %s · 观测 %s" % (period, currency, observed),
+             table(["请求", "已记录 token", "失败", "进行中", "用量完整"], [[str(requests), tokens(total),
+                 str(sum(r["failed_requests"] for r in models)), str(sum(r["in_flight"] for r in models)),
+                 "%d/%d" % (budget["workload"]["priceable_requests"], requests)]], range(5)),
+             "", "模型用量与费用（%s）" % currency]
+    usage = []
+    for row in models:
+        usage.append([label(row["model"]), row["requests"],
+            *(tokens(row[k]) if row["unknown_usage"] < row["requests"] else "—"
+              for k in ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens")),
+            money_cell(row["actual_cost"], row["actual_known_requests"], row["requests"]),
+            money_cell(row["estimated_cost"], row["estimated_known_requests"], row["requests"])])
+    if models:
+        totals = ["合计", requests, *(tokens(sum(r[k] for r in models))
+                    for k in ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens"))]
+        for field, count in (("actual_cost", "actual_known_requests"), ("estimated_cost", "estimated_known_requests")):
+            covered = sum(r[count] for r in models)
+            value = sum((Decimal(r[field] or "0") for r in models), Decimal(0)) if covered else None
+            totals.append(money_cell(value, covered, requests))
+        usage.append(totals)
+        lines.append(table(["模型", "请求", "输入", "缓存读", "缓存写", "输出", "实扣", "估算"], usage, range(1, 8)))
+    else:
+        lines.append(table(["状态"], [["本期暂无请求"]]))
+
+    lines.extend(["", "预算对比（相同 token 用量，%s）" % currency])
+    priced = [r for r in budget["comparisons"] if r["pricing"]["source"] != "unknown"]
+    if priced:
+        rows = []
+        for row in sorted(priced, key=lambda r: (r["observed_workload_cost"] is None,
+                          Decimal(r["observed_workload_cost"] or "0"), r["model"])):
+            info = row["pricing"]
+            source = ("校准 %d窗/%d请求" % (info["samples"], info["requests"])) if info["source"] == "balance_calibration" else "配置单价"
+            unit = money_cell(info["blended_per_million"]) if info["source"] == "balance_calibration" else "分项计价"
+            rows.append([label(row["model"]), unit, money_cell(row["observed_workload_cost"]),
+                         money_cell(row["weekly_cost"]), money_cell(row["monthly_cost"]), source])
+        lines.append(table(["模型", "综合/百万token", "本期折算", "预计每周", "预计每月", "价格依据"], rows, (1, 2, 3, 4)))
+    else:
+        lines.append(table(["状态", "原因"], [["暂不能估算", "尚无可用单价或有效 CNY 校准样本" if currency == "CNY"
+                                             else "尚无可用单价或有效校准样本"]]))
+    notices = []
+    unknown = sum(r["pricing"]["source"] == "unknown" for r in budget["comparisons"])
+    if priced and unknown:
+        notices.append("另有 %d 个模型缺少价格，未参与对比" % unknown)
+    if days < 1:
+        notices.append("观测不足 24 小时，暂不外推周/月预算")
+    excluded = budget["workload"]["excluded_requests"]
+    if excluded:
+        notices.append("%d 条请求用量不完整，未纳入预算" % excluded)
+    rejected = sum(s["status"] != "accepted" for s in data["calibration_samples"])
+    if rejected:
+        notices.append("%d 个校准窗口未通过校验" % rejected)
+    if notices:
+        lines.append("提示：" + "；".join(notices) + "。")
+    lines.extend(["", "— 表示未知，不是 0；* 表示部分费用。输入已包含缓存读/写，勿重复相加。",
+                  "K/M/B 为千/百万/十亿 token。预算受缓存比例、计费延迟和日均用量影响。",
+                  "完整数值、覆盖率与校准明细：codex-pool report --period %s --json（只读，不查询额度）。" % budget["period"]])
     return "\n".join(lines)

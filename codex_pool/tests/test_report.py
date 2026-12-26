@@ -1,5 +1,6 @@
 import datetime as dt
 import unittest
+import unicodedata
 from decimal import Decimal
 
 from codex_pool.report import budget_report, render_report
@@ -66,7 +67,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(Decimal(comparison["observed_workload_cost"]), Decimal("0.0008"))
         output = render_report({"budget": result, "calibration_samples": []})
         self.assertIn("CNY", output)
-        self.assertIn("unknown", output)
+        self.assertIn("—", output)
         self.assertIn("alternative", output)
 
     def test_cache_writes_are_counted_once_in_empirical_estimates(self):
@@ -78,6 +79,33 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(Decimal(result["models"][0]["estimated_cost"]), Decimal("1.1"))
         result = self.report(rows=[row], prices={"sample": {"input": "1", "cached_input": "1", "output": "1"}})
         self.assertIsNone(result["models"][0]["estimated_cost"])
+
+    def test_tables_align_unicode_and_summarize_missing_prices(self):
+        row = dict(self.row, model="测试模型-with-a-very-long-name\n\033[31m")
+        output = render_report({"budget": self.report(rows=[row]), "calibration_samples": []})
+        widths = []
+        for line in output.splitlines():
+            if line.startswith("┌"):
+                widths = []
+            if line.startswith(("┌", "│", "├", "└")):
+                widths.append(sum(0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line))
+            if line.startswith("└"):
+                self.assertEqual(len(set(widths)), 1)
+        self.assertNotIn("\033", output)
+        self.assertIn("暂不能估算", output)
+        self.assertNotIn("unknown", output)
+        self.assertIn("合计", output)
+
+    def test_table_marks_partial_cost_and_keeps_sample_rate(self):
+        rows = [dict(self.row, actual_cost="0.2"), dict(self.row, input_tokens=None, output_tokens=None)]
+        result = self.report(rows=rows, samples=[self.sample])
+        output = render_report({"budget": result, "calibration_samples": []})
+        self.assertIn("0.2000*", output)
+        self.assertIn("1.1000*", output)
+        self.assertIn("1,000.0000", output)
+        self.assertIn("1窗/2请求", output)
+        self.assertIn("1 条请求用量不完整", output)
+        self.assertNotIn("sample tokens", output)
 
 
 if __name__ == "__main__":
