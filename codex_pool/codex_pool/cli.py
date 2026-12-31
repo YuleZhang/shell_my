@@ -5,6 +5,7 @@ import datetime as dt
 import http.client
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -14,7 +15,18 @@ from pathlib import Path
 
 from .config import Config, PoolError, default_config, outside_checkout, private_read
 from .gateway import local_token, serve
-from .report import render_report
+from .report import render_monthly_actual, render_report
+
+
+def report_month(value):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}", value):
+        raise argparse.ArgumentTypeError("month must be YYYY-MM")
+    year, month = (int(part) for part in value.split("-"))
+    try:
+        dt.date(year, month, 1)
+    except ValueError:
+        raise argparse.ArgumentTypeError("month must be a valid YYYY-MM") from None
+    return value
 
 
 def request_local(config, endpoint):
@@ -78,19 +90,39 @@ def render_status(data, color=False, width=110, unicode=True):
         full, empty = ("━", "─") if unicode else ("#", "-")
         return full * filled + empty * (size - filled)
 
+    def timestamp(value):
+        if value is None:
+            return "unknown"
+        try:
+            return dt.datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError, OverflowError, OSError):
+            return "unknown"
+
+    def safe(value):
+        return "".join(c if c.isprintable() else " " for c in str(value))
+
     accounts = data["accounts"]
     maximum = data.get("refresh_max_attempts", 21)
     complete = sum(a.get("refresh_complete", 0) for a in accounts)
     failed = sum(not a.get("refresh_complete", 0) and a.get("refresh_attempts", 0) >= maximum for a in accounts)
-    running = data["refresh_in_progress"]
-    state = "REFRESHING" if running else ("INCOMPLETE" if complete < len(accounts) else "COMPLETE")
+    quota_errors = sum(bool(a.get("quota_error")) or bool(a.get("error_kind")) for a in accounts)
+    running = data.get("refresh_in_progress", False)
+    stale_count = sum(bool(a.get("stale")) for a in accounts)
+    state = "REFRESHING" if running else ("INCOMPLETE" if complete < len(accounts) or quota_errors or stale_count else "COMPLETE")
     bound = Counter(b["account"] for b in data["bindings"])
     lines = [paint("CODEX POOL  /  cached quota  /  " + data["currency"], "1"),
              "Refresh  [%s] %d/%d  %s%s" % (
                  bar(complete / max(1, len(accounts)), 20), complete, len(accounts), state,
-                 "  |  %d failed (retry limit)" % failed if failed else ""),
+                 "  |  %d quota errors" % quota_errors if quota_errors else
+                 ("  |  %d failed (retry limit)" % failed if failed else "")),
              "Sessions %d  |  In flight %d  |  Timezone %s" % (
                  len(data["bindings"]), data["in_flight"], data["timezone"])]
+    schedule = data.get("refresh_schedule") or {}
+    if schedule:
+        lines.append("Refresh schedule: %s | %s | next %s" % (
+            timestamp(schedule.get("cycle")), safe(schedule.get("reason", "unknown")),
+            timestamp(schedule.get("next_due")) if isinstance(schedule.get("next_due"), (int, float))
+            else safe(schedule.get("next_due", "unknown"))))
     for priority, title in (("normal", "NORMAL"), ("low", "RESERVE / last used")):
         rows = sorted((a for a in accounts if a["priority"] == priority),
                       key=lambda a: (a["remaining"] is None, -Decimal(a["remaining"] or "0"), a["id"]))
@@ -102,14 +134,23 @@ def render_status(data, color=False, width=110, unicode=True):
             title, len(rows), format(remaining, ",.2f"), data["currency"]), "1")])
         for a in rows:
             attempts = a.get("refresh_attempts", 0)
-            if a["quota_error"]:
+            error_kinds = {"quota_query_failed": "QUOTA QUERY FAILED",
+                           "invalid_quota_snapshot": "INVALID SNAPSHOT",
+                           "period_not_rolled_over": "PERIOD NOT ROLLED OVER"}
+            if a["quota_error"] or a.get("error_kind"):
                 label = ("RETRY" if running and attempts < maximum else "FAILED") + " %d/%d" % (attempts, maximum)
-                if a["remaining"] is not None:
+                if a["remaining"] is not None or a.get("stale"):
                     label += " STALE"
+                if a.get("error_kind"):
+                    label += " " + error_kinds.get(a["error_kind"], "ERROR")
             elif running and not a.get("refresh_complete", 0):
                 label = "QUERY %d/%d" % (attempts, maximum)
             else:
                 label = "EXHAUSTED" if a["exhausted"] else ("READY" if a["remaining"] is not None else "UNKNOWN")
+                if a.get("stale"):
+                    label += " STALE"
+            if a.get("monthly_error"):
+                label += " MONTHLY PERIOD UNKNOWN"
             if a["remaining"] is None:
                 gauge, percentage, amount, code = "?" * 16, "   ?  ", "unknown", "33"
             else:
@@ -121,16 +162,24 @@ def render_status(data, color=False, width=110, unicode=True):
             alias = a["id"] if len(a["id"]) <= 20 else a["id"][:17] + "..."
             row = "  %-20s [%s] %s" % (alias, paint(gauge, code), percentage)
             detail = "%s  |  S:%d  %s" % (amount, bound[a["id"]], label)
+            detail += "  |  attempt %s  |  snapshot %s" % (
+                timestamp(a.get("last_attempt")), timestamp(a.get("checked")))
             if width < 110:
                 lines.extend([row, "    " + detail])
             else:
                 lines.append(row + "  " + detail)
-    checked = [a["checked"] for a in accounts if a["checked"] is not None]
+    checked = [a["checked"] for a in accounts if a.get("checked") is not None]
     lines.extend(["", "Bars: remaining / total; S: bound session families. Unknown is never zero.",
                   "Read-only cached view; no quota queries. Failed/stale accounts do not unlock reserves."])
     if checked:
         lines.append("Snapshots: %s .. %s" % tuple(dt.datetime.fromtimestamp(t).strftime("%m-%d %H:%M")
                                                    for t in (min(checked), max(checked))))
+    ledger = data.get("monthly_actual")
+    if isinstance(ledger, dict):
+        lines.extend(["", render_monthly_actual(ledger, summary=True).replace("2. ", "", 1)])
+    unsettled = data.get("monthly_unsettled") or []
+    if unsettled:
+        lines.append("Pending settlement months: " + ", ".join(safe(month) for month in unsettled))
     return "\n".join(lines)
 
 
@@ -141,9 +190,13 @@ def main(argv=None):
     commands.add_parser("serve", help="Run the loopback gateway in the foreground")
     status = commands.add_parser("status", help="Show cached quota bars without quota queries")
     status.add_argument("--json", action="store_true", help="Print machine-readable cached status")
-    report = commands.add_parser("report", help="Show model token usage, calibrated costs, and budgets")
-    report.add_argument("--period", choices=("week", "month", "all"), default="week")
-    report.add_argument("--json", action="store_true", help="Print the full ledger and budget data as JSON")
+    report = commands.add_parser("report", help="Show request estimates or real monthly upstream quota spend")
+    selection = report.add_mutually_exclusive_group()
+    selection.add_argument("--period", choices=("week", "month", "all"),
+                           help="Request estimate period (default: week)")
+    selection.add_argument("--month", type=report_month, metavar="YYYY-MM",
+                           help="Show only real account-wide upstream quota spend for a month")
+    report.add_argument("--json", action="store_true", help="Print the full report data as JSON")
     commands.add_parser("profile", help="Create a private native Codex profile for codex -p pool")
     args = parser.parse_args(argv)
     os.umask(0o077)
@@ -154,7 +207,7 @@ def main(argv=None):
         elif args.command in ("status", "report"):
             endpoint = "/pool/" + args.command
             if args.command == "report":
-                endpoint += "?period=" + args.period
+                endpoint += "?month=" + args.month if args.month else "?period=" + (args.period or "week")
             data = request_local(config, endpoint)
             if args.command == "status" and not args.json:
                 print(render_status(data, color=sys.stdout.isatty() and "NO_COLOR" not in os.environ,

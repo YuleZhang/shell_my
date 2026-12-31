@@ -5,7 +5,9 @@ import threading
 import unittest
 from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
+from codex_pool.config import PoolError
 from codex_pool.gateway import Events, Gateway, Handler, identity, local_token
 from codex_pool.state import Pool
 from support import fixture
@@ -23,6 +25,7 @@ class GatewayTests(unittest.TestCase):
 
         self.pool = Pool(self.config, query)
         self.received = []
+        self.rejections = {}
         self.mode = "json"
         self.content_type = "text/event-stream"
         case = self
@@ -36,6 +39,15 @@ class GatewayTests(unittest.TestCase):
             def do_POST(self):
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 case.received.append((self.path, dict(self.headers), raw))
+                account = next(a for a, key in case.config.keys.items()
+                               if self.headers["Authorization"] == "Bearer " + key)
+                if account in case.rejections:
+                    status, body = case.rejections[account]
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 if case.mode == "quota" or (case.mode in ("zero", "once") and len(case.received) == 1):
                     case.balances["alpha"].update(used="100", remaining="0")
                     body = json.dumps({"error": {"code": "balance_empty"}}).encode()
@@ -218,6 +230,22 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.call(path="/pool/report?period=invalid")[0], 400)
         self.assertEqual(len(self.queries), queries)
 
+    def test_month_report_contains_only_quota_facts_and_rejects_invalid_months(self):
+        import datetime as dt
+        month = dt.datetime.now().strftime("%Y-%m")
+        self.call()
+        queries = len(self.queries)
+        status, raw, _ = self.call(path="/pool/report?month=" + month)
+        self.assertEqual(status, 200)
+        data = json.loads(raw)
+        self.assertEqual(set(data), {"monthly_actual"})
+        self.assertEqual(data["monthly_actual"]["month"], month)
+        self.assertIsNone(data["monthly_actual"]["confirmed_total"])
+        for query in ("month=2026-13", "month=", "month=2026-1", "month=9999-12",
+                      "month=2026-12&period=week", "month=2026-12&month=2026-11"):
+            self.assertEqual(self.call(path="/pool/report?" + query)[0], 400)
+        self.assertEqual(len(self.queries), queries)
+
     def test_zero_rejection_switches_once_and_queries_only_old_account(self):
         self.mode = "zero"
         status, _, _ = self.call()
@@ -227,32 +255,82 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(self.queries[3:], ["alpha"])
         self.assertEqual(self.received[1][1]["Authorization"], "Bearer " + self.config.keys["beta"])
 
-    def test_402_retries_only_for_configured_quota_code(self):
+    def test_402_switches_and_queries_only_failed_account(self):
         self.mode = "once"
-        self.assertEqual(self.call()[0], 402)
-        self.assertEqual(len(self.received), 1)
-        self.assertEqual(self.pool.report()["switches"], [])
-        self.received.clear()
-        self.config.zero_codes = ["40005"]
-        self.assertEqual(self.call()[0], 200)
+        status, _, raw = self.call()
+        self.assertEqual(status, 200)
         self.assertEqual(len(self.received), 2)
         self.assertEqual(self.queries[3:], ["alpha"])
+        self.assertTrue(all(request[2] == raw for request in self.received))
         self.assertEqual(self.pool.report()["switches"][0]["new_account"], "beta")
+        self.assertEqual(self.pool.report()["budget"]["failure_reasons"], {"balance_exhausted": 1})
 
-    def test_quota_rejections_stop_after_one_retry_and_report_switch(self):
+    def test_402_switches_despite_positive_balance(self):
+        self.pool.choose("session-one")
+        self.queries.clear()
+        self.rejections["alpha"] = (402, b'Payment Required')
+        status, _, raw = self.call()
+        self.assertEqual(status, 200)
+        self.assertEqual(self.queries, ["alpha"])
+        self.assertEqual(len(self.received), 2)
+        self.assertTrue(all(request[2] == raw for request in self.received))
+        self.assertEqual(self.pool.report()["switches"][0]["new_account"], "beta")
+        account = next(a for a in self.pool.status()["accounts"] if a["id"] == "alpha")
+        self.assertTrue(account["exhausted"])
+        self.assertEqual(account["remaining"], "90")
+        self.assertEqual(self.pool.report()["budget"]["failure_reasons"], {"balance_exhausted": 1})
+        self.assertEqual(self.call()[0], 200)
+        self.assertEqual(self.received[-1][1]["Authorization"], "Bearer " + self.config.keys["beta"])
+
+    def test_402_switches_despite_failed_quota_query(self):
+        self.pool.choose("session-one")
+        self.rejections["alpha"] = (402, b'Payment Required')
+        with patch.object(self.pool, "query", side_effect=PoolError("synthetic failure")) as query:
+            self.assertEqual(self.call()[0], 200)
+            query.assert_called_once_with("alpha")
+        self.assertEqual(len(self.received), 2)
+        self.assertEqual(self.pool.report()["switches"][0]["new_account"], "beta")
+        account = next(a for a in self.pool.status()["accounts"] if a["id"] == "alpha")
+        self.assertTrue(account["exhausted"])
+        self.assertTrue(account["quota_error"])
+
+    def test_non_quota_rejection_does_not_query_or_retry(self):
+        self.pool.choose("session-one")
+        self.queries.clear()
+        for status in (401, 403, 429, 500):
+            self.rejections["alpha"] = (status, b'Request rejected')
+            self.assertEqual(self.call()[0], status)
+        self.assertEqual(len(self.received), 4)
+        self.assertEqual(self.queries, [])
+        self.assertEqual(self.pool.report()["switches"], [])
+
+    def test_multiple_quota_rejections_reach_third_account_from_cache(self):
+        self.pool.choose("session-one")
+        self.queries.clear()
+        for account in ("alpha", "beta"):
+            self.rejections[account] = (402, b'Payment Required')
+        status, _, raw = self.call()
+        self.assertEqual(status, 200)
+        self.assertEqual(self.queries, ["alpha", "beta"])
+        self.assertEqual([r[1]["Authorization"] for r in self.received],
+                         ["Bearer " + self.config.keys[a] for a in ("alpha", "beta", "reserve")])
+        self.assertTrue(all(request[2] == raw for request in self.received))
+
+    def test_quota_rejections_try_each_account_once_and_report_switches(self):
         from codex_pool.report import render_report
         self.config.zero_codes = ["40005"]
         self.mode = "quota"
         status, body, _ = self.call()
-        self.assertEqual(status, 402)
-        self.assertEqual(json.loads(body)["error"]["code"], "balance_exhausted")
-        self.assertEqual(len(self.received), 2)
-        self.assertEqual(self.queries[3:], ["alpha", "beta"])
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)["error"]["code"], "pool_unavailable_check_status")
+        self.assertEqual(len(self.received), 3)
+        self.assertEqual(self.queries[3:], ["alpha", "beta", "reserve"])
+        self.assertEqual(len({r[1]["Authorization"] for r in self.received}), 3)
         report = self.pool.report()
-        self.assertEqual(report["budget"]["failure_reasons"], {"balance_exhausted": 2})
+        self.assertEqual(report["budget"]["failure_reasons"], {"balance_exhausted": 3})
         self.assertEqual([(r["old_account"], r["new_account"]) for r in report["switches"]],
-                         [("alpha", "beta")])
-        self.assertIn("额度耗尽拒绝 2 次，账户切换 1 次", render_report(report))
+                         [("beta", "reserve"), ("alpha", "beta")])
+        self.assertIn("额度耗尽拒绝 3 次，账户切换 2 次", render_report(report))
 
     def test_confirmed_quota_error_formats(self):
         from codex_pool.gateway import quota_rejected
@@ -260,11 +338,11 @@ class GatewayTests(unittest.TestCase):
                     b'{"error":{"message":"API Key quota has been exhausted. | Used 101 of 100"}}',
                     b'API Key quota has been exhausted. [code=40005]'):
             self.assertTrue(quota_rejected(402, raw, ["40005"]))
-            self.assertFalse(quota_rejected(402, raw, []))
+            self.assertTrue(quota_rejected(402, raw, []))
             for status in (401, 403, 429, 500):
                 self.assertFalse(quota_rejected(status, raw, ["40005"]))
-        for raw in (b'Payment Required', b'{"error":{"code":40006}}', b'[]', b'{"error":null}'):
-            self.assertFalse(quota_rejected(402, raw, ["40005"]))
+        for raw in (b'', b'Payment Required', b'{"error":{"code":40006}}', b'[]', b'{"error":null}'):
+            self.assertTrue(quota_rejected(402, raw, []))
 
     def test_sse_usage_and_no_replay_after_partial_stream(self):
         self.mode = "sse"

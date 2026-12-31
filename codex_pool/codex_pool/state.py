@@ -13,6 +13,7 @@ from decimal import Decimal
 
 from .config import PoolError, money
 from .report import budget_report, risk_level
+from .monthly import monthly_report, period_month, valid_month
 
 
 USAGE_FIELDS = ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens")
@@ -30,6 +31,22 @@ def week_boundary(now):
     if local < monday:
         monday -= dt.timedelta(days=7)
     return monday.timestamp()
+
+
+def refresh_boundary(now):
+    midnight = dt.datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(midnight.timestamp(), week_boundary(now))
+
+
+def refresh_schedule(now):
+    local = dt.datetime.fromtimestamp(now)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    boundary = refresh_boundary(now)
+    reason = "weekly" if boundary == week_boundary(now) else ("monthly" if local.day == 1 else "daily")
+    next_due = (midnight + dt.timedelta(days=1)).timestamp()
+    if local.weekday() == 0 and local.hour < 8:
+        next_due = midnight.replace(hour=8).timestamp()
+    return {"cycle": boundary, "reason": reason, "next_due": next_due}
 
 
 def query_quota(config, account):
@@ -84,6 +101,8 @@ class Pool:
                 id INTEGER PRIMARY KEY, account TEXT NOT NULL, checked REAL NOT NULL,
                 total TEXT NOT NULL, used TEXT NOT NULL, remaining TEXT NOT NULL,
                 period TEXT NOT NULL, currency TEXT NOT NULL, reason TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS monthly_members (
+                month TEXT NOT NULL, account TEXT NOT NULL, PRIMARY KEY(month, account));
             CREATE TABLE IF NOT EXISTS reconciliations (
                 account TEXT NOT NULL, start REAL NOT NULL, end REAL NOT NULL,
                 actual_delta TEXT NOT NULL, currency TEXT NOT NULL);
@@ -116,11 +135,27 @@ class Pool:
                                     (len(rows), anomalies, sample["id"]))
         if "effort" not in {r[1] for r in self.db.execute("PRAGMA table_info(requests)")}:
             self.db.execute("ALTER TABLE requests ADD COLUMN effort TEXT")
+        for column, kind in (("last_attempt", "REAL"), ("error_kind", "TEXT")):
+            if column not in {r[1] for r in self.db.execute("PRAGMA table_info(accounts)")}:
+                self.db.execute("ALTER TABLE accounts ADD COLUMN %s %s" % (column, kind))
+        for column, kind in (("billing_month", "TEXT"), ("finalized", "INTEGER NOT NULL DEFAULT 0")):
+            if column not in {r[1] for r in self.db.execute("PRAGMA table_info(snapshots)")}:
+                self.db.execute("ALTER TABLE snapshots ADD COLUMN %s %s" % (column, kind))
+        migrate_months = not self.db.execute("SELECT 1 FROM meta WHERE key='monthly_migration_v1'").fetchone()
         with self.db:
             for account in config.accounts:
                 self.db.execute("INSERT INTO accounts(id,priority) VALUES (?,?) "
                                 "ON CONFLICT(id) DO UPDATE SET priority=excluded.priority",
                                 (account["id"], account.get("priority", "normal")))
+            if migrate_months:
+                for row in self.db.execute("SELECT id,period FROM snapshots WHERE billing_month IS NULL").fetchall():
+                    self.db.execute("UPDATE snapshots SET billing_month=? WHERE id=?", (period_month(row["period"]), row["id"]))
+                # Legacy snapshots cannot identify when a missing account joined; keep coverage conservative.
+                self.db.execute("INSERT OR IGNORE INTO monthly_members SELECT DISTINCT s.billing_month,a.id "
+                                "FROM snapshots s CROSS JOIN accounts a WHERE s.billing_month IS NOT NULL")
+                self.db.execute("INSERT INTO meta VALUES ('monthly_migration_v1','complete')")
+            self.db.executemany("INSERT OR IGNORE INTO monthly_members VALUES (?,?)",
+                                [(dt.datetime.fromtimestamp(clock()).strftime("%Y-%m"), a["id"]) for a in config.accounts])
             self.db.execute("UPDATE requests SET outcome='interrupted', finished=? "
                             "WHERE outcome='in_flight'", (clock(),))
             if getattr(config, "calibration_exclusive", False):
@@ -137,17 +172,44 @@ class Pool:
 
     def _refresh_one(self, account, reason):
         query_started = self.clock()
+        with self.lock, self.db:
+            self.db.execute("UPDATE accounts SET last_attempt=? WHERE id=?", (query_started, account))
         try:
             data = self.query(account)
+        except PoolError:
+            with self.lock, self.db:
+                self.db.execute("UPDATE accounts SET quota_error=1,error_kind='quota_query_failed' WHERE id=?", (account,))
+            return False
+        try:
             total, used, remaining = (money(data[key]) for key in ("total", "used", "remaining"))
             period = data["period_id"]
             if (data["currency"] != self.config.currency or not isinstance(period, str)
                     or not period or len(period) > 128
                     or remaining != max(total - used, Decimal(0))):
                 raise PoolError("Invalid quota snapshot")
-        except (PoolError, KeyError, TypeError):
+            month = data.get("billing_month", period_month(period))
+            if month is not None and (not valid_month(month) or month > dt.datetime.fromtimestamp(self.clock()).strftime("%Y-%m")):
+                raise ValueError
+            if period_month(period) and month != period_month(period):
+                raise ValueError
+            history = data.get("history", [])
+            if not isinstance(history, list) or len(history) > 120:
+                raise ValueError
+            normalized = []
+            for item in history:
+                hm = item["billing_month"]
+                ht, hu, hr = (money(item[k]) for k in ("total", "used", "remaining"))
+                hp, hf = item["period_id"], item["finalized"]
+                if (not valid_month(hm) or hm >= dt.datetime.fromtimestamp(self.clock()).strftime("%Y-%m")
+                        or item["currency"] != self.config.currency or type(hf) is not bool
+                        or not isinstance(hp, str) or not hp or len(hp) > 128
+                        or (period_month(hp) and period_month(hp) != hm)
+                        or hr != max(ht - hu, Decimal(0))):
+                    raise ValueError
+                normalized.append((str(ht), str(hu), str(hr), hp, hm, int(hf)))
+        except (PoolError, KeyError, TypeError, ValueError, AttributeError):
             with self.lock, self.db:
-                self.db.execute("UPDATE accounts SET quota_error=1 WHERE id=?", (account,))
+                self.db.execute("UPDATE accounts SET quota_error=1,error_kind='invalid_quota_snapshot' WHERE id=?", (account,))
             return False
         with self.lock:
             now = self.clock()
@@ -158,17 +220,28 @@ class Pool:
                     self.db.execute("INSERT INTO reconciliations VALUES (?,?,?,?,?)",
                                     (account, old["checked"], now, str(used - money(old["used"])),
                                      self.config.currency))
-                self.db.execute("INSERT INTO snapshots(account,checked,total,used,remaining,period,currency,reason) "
-                                "VALUES (?,?,?,?,?,?,?,?)", (account, now, str(total), str(used),
-                                str(remaining), period, self.config.currency, reason))
+                self.db.execute("INSERT INTO snapshots(account,checked,total,used,remaining,period,currency,reason,billing_month) "
+                                "VALUES (?,?,?,?,?,?,?,?,?)", (account, now, str(total), str(used),
+                                str(remaining), period, self.config.currency, reason, month))
+                for ht, hu, hr, hp, hm, hf in normalized:
+                    self.db.execute("INSERT INTO snapshots(account,checked,total,used,remaining,period,currency,reason,billing_month,finalized) "
+                                    "VALUES (?,?,?,?,?,?,?,?,?,?)", (account, now, ht, hu, hr, hp, self.config.currency, "history", hm, hf))
+                    if not self.db.execute("SELECT 1 FROM monthly_members WHERE month=?", (hm,)).fetchone():
+                        self.db.executemany("INSERT OR IGNORE INTO monthly_members VALUES (?,?)",
+                                            [(hm, alias) for alias in sorted(self.ids)])
+                    self.db.execute("INSERT OR IGNORE INTO monthly_members VALUES (?,?)", (hm, account))
+                if month:
+                    self.db.execute("INSERT OR IGNORE INTO monthly_members VALUES (?,?)", (month, account))
+                stale_period = month is not None and month != dt.datetime.fromtimestamp(now).strftime("%Y-%m")
                 exhausted = remaining == 0 or (old["exhausted"] and old["period"] == period)
                 self.db.execute("UPDATE accounts SET total=?, used=?, remaining=?, period=?, checked=?, "
-                                "quota_error=0, exhausted=? WHERE id=?", (str(total), str(used),
-                                str(remaining), period, now, int(exhausted), account))
-                if reason in ("initial", "weekly"):
-                    self.db.execute("UPDATE refresh_accounts SET complete=1 WHERE account=?", (account,))
+                                "quota_error=?,error_kind=?, exhausted=? WHERE id=?", (str(total), str(used),
+                                str(remaining), period, now, int(stale_period), "period_not_rolled_over" if stale_period else None,
+                                int(exhausted), account))
+                if reason in ("initial", "weekly", "daily", "monthly"):
+                    self.db.execute("UPDATE refresh_accounts SET complete=? WHERE account=?", (int(not stale_period), account))
                 self._calibrate(account, query_started, now, used, total, period, reason)
-            return True
+            return not stale_period
 
     def _backfill(self, account):
         # Bootstrap only unpriced history, never overlap a live calibration window.
@@ -250,9 +323,12 @@ class Pool:
         with self.lock:
             if not self.refresh_done.is_set():
                 return False
-            boundary = str(week_boundary(self.clock()))
-            old = self.db.execute("SELECT value FROM meta WHERE key='refresh_week'").fetchone()
+            schedule = refresh_schedule(self.clock())
+            boundary = str(schedule["cycle"])
+            old = self.db.execute("SELECT value FROM meta WHERE key='refresh_cycle'").fetchone()
             with self.db:
+                self.db.executemany("INSERT OR IGNORE INTO monthly_members VALUES (?,?)",
+                                    [(dt.datetime.fromtimestamp(self.clock()).strftime("%Y-%m"), account) for account in sorted(self.ids)])
                 if not old or old[0] != boundary:
                     self.db.execute("DELETE FROM refresh_accounts")
                     self.db.executemany("INSERT INTO refresh_accounts VALUES (?,0,0)",
@@ -263,7 +339,8 @@ class Pool:
                                     "SELECT id, CASE WHEN checked IS NOT NULL OR quota_error THEN 1 ELSE 0 END, "
                                     "CASE WHEN checked>=? AND quota_error=0 THEN 1 ELSE 0 END FROM accounts",
                                     (float(boundary),))
-                self.db.execute("INSERT OR REPLACE INTO meta VALUES ('refresh_week',?)", (boundary,))
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES ('refresh_week',?)", (str(week_boundary(self.clock())),))
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES ('refresh_cycle',?)", (boundary,))
             pending = [r[0] for r in self.db.execute(
                 "SELECT account FROM refresh_accounts WHERE complete=0 AND attempts<? ORDER BY account",
                 (QUOTA_MAX_ATTEMPTS,)) if r[0] in self.ids]
@@ -282,7 +359,7 @@ class Pool:
                     self.db.execute("UPDATE refresh_accounts SET attempts=attempts+1 WHERE account=?", (account,))
                 if attempts:
                     time.sleep(QUOTA_RETRY_DELAY_SECONDS)
-                if self.refresh_one(account, "weekly" if old else "initial"):
+                if self.refresh_one(account, schedule["reason"] if old else "initial"):
                     return
 
         try:
@@ -316,14 +393,14 @@ class Pool:
             self.db.execute("INSERT INTO sessions VALUES (?,?)", (session, family))
             return family
 
-    def _candidate(self):
+    def _candidate(self, attempted=()):
         accounts = [dict(row) for row in self.db.execute("SELECT * FROM accounts") if row["id"] in self.ids]
         normal = [a for a in accounts if a["priority"] == "normal"]
         # Unknown or stale-positive primary balances must not activate reserve accounts.
         tier = normal if any(not a["exhausted"] for a in normal) else [
             a for a in accounts if a["priority"] == "low"]
         eligible = [a for a in tier if a["remaining"] is not None
-                    and not a["exhausted"] and money(a["remaining"]) > 0]
+                    and not a["exhausted"] and money(a["remaining"]) > 0 and a["id"] not in attempted]
         if not eligible:
             raise PoolError("No eligible account with a known positive balance; inspect pool status")
 
@@ -340,29 +417,36 @@ class Pool:
 
         return min(eligible, key=score)["id"]
 
-    def choose(self, family):
+    def choose(self, family, attempted=()):
         self.refresh_due()
-        if not self.refresh_done.wait(self.refresh_wait_seconds()):
-            raise PoolError("Weekly refresh is still in progress")
+        if not self.refresh_done.is_set():
+            with self.lock:
+                bound = self.db.execute("SELECT a.* FROM bindings b JOIN accounts a ON a.id=b.account "
+                                        "WHERE b.family=?", (family,)).fetchone()
+                cached_available = (bound is not None and bound["id"] in self.ids
+                                    and bound["id"] not in attempted and not bound["exhausted"]
+                                    and bound["remaining"] is not None and money(bound["remaining"]) > 0)
+            if not cached_available and not self.refresh_done.wait(self.refresh_wait_seconds()):
+                raise PoolError("Quota refresh is still in progress")
         with self.route_lock:
-            return self._choose(family)
+            return self._choose(family, attempted)
 
     def refresh_wait_seconds(self):
         per_account = QUOTA_MAX_ATTEMPTS * QUOTA_TIMEOUT_SECONDS + (QUOTA_MAX_ATTEMPTS - 1) * QUOTA_RETRY_DELAY_SECONDS
         return ((len(self.ids) + 3) // 4) * per_account + 10
 
-    def _choose(self, family):
+    def _choose(self, family, attempted=()):
         with self.lock:
             old = self.db.execute("SELECT * FROM bindings WHERE family=?", (family,)).fetchone()
             if old:
                 if old["account"] not in self.ids:
                     raise PoolError("Bound account was removed; restore it before resuming")
                 account = self.db.execute("SELECT * FROM accounts WHERE id=?", (old["account"],)).fetchone()
-                if not account["exhausted"]:
+                if not account["exhausted"] and old["account"] not in attempted:
                     with self.db:
                         self.db.execute("UPDATE bindings SET seen=? WHERE family=?", (self.clock(), family))
                     return old["account"]
-        if old:
+        if old and old["account"] not in attempted:
             # Only the outgoing account is queried on a switch, never the destination.
             refreshed = self.refresh_one(old["account"], "switch")
             with self.lock:
@@ -370,7 +454,7 @@ class Pool:
                 if refreshed and not account["exhausted"]:
                     return old["account"]
         with self.lock:
-            chosen = self._candidate()
+            chosen = self._candidate(attempted)
             now = self.clock()
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO bindings VALUES (?,?,?,?)", (family, chosen, now, now))
@@ -446,20 +530,48 @@ class Pool:
 
     def status(self):
         with self.lock:
+            now = self.clock()
+            accounts = [dict(r) for r in self.db.execute(
+                "SELECT a.*, COALESCE(r.attempts,0) AS refresh_attempts, "
+                "COALESCE(r.complete,0) AS refresh_complete FROM accounts a "
+                "LEFT JOIN refresh_accounts r ON r.account=a.id") if r["id"] in self.ids]
+            for account in accounts:
+                account["billing_month"] = period_month(account["period"])
+                account["stale"] = bool(account["quota_error"] or account["checked"] is None
+                                        or account["checked"] < refresh_boundary(now))
+                snapshot = self.db.execute("SELECT billing_month FROM snapshots WHERE account=? AND reason!='history' "
+                                           "ORDER BY checked DESC,id DESC LIMIT 1", (account["id"],)).fetchone()
+                if snapshot:
+                    account["billing_month"] = snapshot[0]
+                account["monthly_error"] = "monthly_period_unknown" if account["checked"] is not None and not account["billing_month"] else None
+            current = dt.datetime.fromtimestamp(now).strftime("%Y-%m")
+            months = [r[0] for r in self.db.execute("SELECT DISTINCT month FROM monthly_members WHERE month<? ORDER BY month", (current,))]
             return {"currency": self.config.currency, "timezone": time.tzname[0],
                     "refresh_in_progress": not self.refresh_done.is_set(),
                     "refresh_max_attempts": QUOTA_MAX_ATTEMPTS,
                     "refresh_week": [dict(r) for r in self.db.execute("SELECT * FROM meta")],
-                    "accounts": [dict(r) for r in self.db.execute(
-                        "SELECT a.*, COALESCE(r.attempts,0) AS refresh_attempts, "
-                        "COALESCE(r.complete,0) AS refresh_complete FROM accounts a "
-                        "LEFT JOIN refresh_accounts r ON r.account=a.id") if r["id"] in self.ids],
+                    "refresh_schedule": refresh_schedule(now),
+                    "monthly_actual": self.monthly_actual(current),
+                    "monthly_unsettled": [month for month in months if not self.monthly_actual(month)["finalized"]],
+                    "accounts": accounts,
                     "bindings": [dict(r) for r in self.db.execute("SELECT * FROM bindings")],
                     "in_flight": self.db.execute("SELECT COUNT(*) FROM requests WHERE outcome='in_flight'").fetchone()[0],
                     "recent_switches": [dict(r) for r in self.db.execute("SELECT * FROM switches ORDER BY at DESC LIMIT 10")]}
 
-    def report(self, period="all"):
+    def monthly_actual(self, month):
         with self.lock:
+            snapshots = [dict(r) for r in self.db.execute(
+                "SELECT * FROM snapshots WHERE billing_month=? ORDER BY checked,id", (month,))]
+            members = [r[0] for r in self.db.execute("SELECT account FROM monthly_members WHERE month=?", (month,))]
+            if month == dt.datetime.fromtimestamp(self.clock()).strftime("%Y-%m"):
+                members = set(members) | self.ids
+            accounts = {r["id"]: dict(r) for r in self.db.execute("SELECT * FROM accounts")}
+            return monthly_report(month, snapshots, members, accounts, self.config.currency, self.clock(), refresh_boundary(self.clock()))
+
+    def report(self, period="all", month=None):
+        with self.lock:
+            if month is not None:
+                return {"monthly_actual": self.monthly_actual(month)}
             rows = [dict(r) for r in self.db.execute("SELECT * FROM requests ORDER BY started")]
             samples = [dict(r) for r in self.db.execute("SELECT * FROM calibration_samples ORDER BY end")]
             for sample in samples:
@@ -487,6 +599,7 @@ class Pool:
                 for field in ("actual_cost", "estimated_cost"):
                     group[field] = str(group[field])
             return {"by_day_account_model": list(groups.values()),
+                    "monthly_actual": self.monthly_actual(dt.datetime.fromtimestamp(self.clock()).strftime("%Y-%m")),
                     "budget": budget,
                     "switches": [dict(r) for r in self.db.execute(
                         "SELECT old_account,new_account,at,reason FROM switches WHERE at>=? ORDER BY at DESC",

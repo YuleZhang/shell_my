@@ -3,7 +3,7 @@ import unittest
 import unicodedata
 from decimal import Decimal
 
-from codex_pool.report import budget_report, render_report
+from codex_pool.report import budget_report, render_monthly_actual, render_report
 
 
 class ReportTests(unittest.TestCase):
@@ -19,6 +19,19 @@ class ReportTests(unittest.TestCase):
     def report(self, rows=None, samples=None, prices=None, period="week"):
         return budget_report(rows if rows is not None else [self.row], samples or [], prices or {},
                              "CNY", self.now, period)
+
+    def ledger(self, **changes):
+        value = {"month": "2026-01", "currency": "CNY", "as_of": self.now,
+                 "confirmed_total": "12.5", "expected_accounts": 2, "known_accounts": 2,
+                 "missing_accounts": [], "stale_accounts": [], "unsettled_accounts": [],
+                 "complete": True, "finalized": False,
+                 "accounts": [{"account": "alpha", "used": "7.5", "checked": self.now,
+                               "finalized": False, "quota_error": False, "periods": ["2026-01"]},
+                              {"account": "beta", "used": "5", "checked": self.now,
+                               "finalized": False, "quota_error": False, "periods": ["2026-01"]}],
+                 "scope": "all configured accounts; upstream cumulative quota used"}
+        value.update(changes)
+        return value
 
     def test_unknown_cost_is_not_zero(self):
         result = self.report()
@@ -147,6 +160,57 @@ class ReportTests(unittest.TestCase):
         output = render_report({"budget": result, "calibration_samples": []})
         for text in ("未完成请求分类", "历史中断", "上游超时", "客户端连接断开", "上游 HTTP 403"):
             self.assertIn(text, output)
+
+    def test_month_only_report_contains_real_account_wide_facts_without_budget(self):
+        output = render_report({"monthly_actual": self.ledger()})
+        self.assertIn("账户月度真实上游额度消费", output)
+        self.assertIn("all configured accounts", output)
+        self.assertIn("12.5000 CNY", output)
+        self.assertIn("alpha", output)
+        self.assertIn("当前月未最终结算", output)
+        self.assertIn("已观察部分合计", output)
+        self.assertNotIn("月度已结算总额", output)
+        self.assertNotIn("预算", output)
+        self.assertNotIn("预计每月", output)
+
+    def test_monthly_unknown_and_incomplete_coverage_never_become_zero_or_total(self):
+        ledger = self.ledger(confirmed_total=None, expected_accounts=3, known_accounts=1,
+                             missing_accounts=["missing"], complete=False,
+                             stale_accounts=["alpha"], unsettled_accounts=["alpha"],
+                             accounts=[{"account": "alpha", "used": None, "checked": None,
+                                        "finalized": False, "quota_error": True, "periods": []}])
+        output = render_monthly_actual(ledger)
+        self.assertIn("已观察部分合计：— CNY（未知，不是 0）", output)
+        self.assertIn("1/3", output)
+        self.assertIn("覆盖不完整", output)
+        self.assertIn("含过期快照", output)
+        self.assertIn("等待上游结算", output)
+        self.assertIn("missing", output)
+        self.assertIn("额度查询失败", output)
+        self.assertIn("快照 unknown", output)
+        self.assertNotIn("月度已结算总额", output)
+        self.assertNotIn("0.0000", output)
+
+    def test_finalized_complete_month_has_a_real_total_and_old_pending_is_distinct(self):
+        settled = self.ledger(finalized=True, unsettled_accounts=[],
+                              accounts=[dict(account, finalized=True) for account in self.ledger()["accounts"]])
+        output = render_monthly_actual(settled)
+        self.assertIn("月度已结算总额：12.5000 CNY", output)
+        self.assertIn("状态：已最终结算", output)
+        pending = self.ledger(month="2025-12", finalized=False, unsettled_accounts=["beta"])
+        self.assertIn("历史月待结算", render_monthly_actual(pending))
+        failed = self.ledger(finalized=True, accounts=[dict(self.ledger()["accounts"][0], quota_error=True)])
+        self.assertNotIn("月度已结算总额", render_monthly_actual(failed))
+
+    def test_normal_report_appends_monthly_actual_after_clearly_labeled_estimates(self):
+        output = render_report({"budget": self.report(), "calibration_samples": [],
+                                "monthly_actual": self.ledger()})
+        self.assertIn("1. 当前期间 Token 实况、费用估算与预测", output)
+        self.assertIn("1.3 费用估算与预测", output)
+        self.assertIn("不是账户真实月度消费", output)
+        self.assertIn("请求实扣仅来自响应明示金额", output)
+        self.assertGreater(output.index("2. 账户月度真实上游额度消费"),
+                           output.index("1.4 事实与估算"))
 
 
 if __name__ == "__main__":

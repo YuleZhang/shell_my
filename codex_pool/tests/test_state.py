@@ -35,7 +35,7 @@ class StateTests(unittest.TestCase):
         self.assertEqual(self.pool.choose("two"), "beta")
         self.now += MIN_BINDING_SECONDS * 2
         self.assertEqual(self.pool.choose("one"), "alpha")
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(self.calls), 6)
 
     def test_resume_and_related_session_survive_restart(self):
         family = self.pool.family("root-session", explicit="task")
@@ -66,6 +66,28 @@ class StateTests(unittest.TestCase):
         self.pool.exhausted("beta")
         self.balances["beta"].update(used="100", remaining="0")
         self.assertEqual(self.pool.choose("first"), "reserve")
+
+    def test_cached_exhaustion_switches_each_family_without_rejected_requests(self):
+        self.pool.choose("one")
+        self.pool.family("child", parent="one")
+        with self.pool.db:
+            self.pool.db.execute("INSERT INTO bindings VALUES (?,?,?,?)", ("two", "alpha", self.now, self.now))
+        self.balances["alpha"].update(used="100", remaining="0")
+        self.pool.refresh_one("alpha", "weekly")
+        self.now += 60
+        self.assertEqual(self.pool.choose("one"), "beta")
+        self.assertEqual(self.pool.choose("two"), "beta")
+        self.assertEqual(self.pool.choose(self.pool.family("child")), "beta")
+        self.assertEqual(len(self.pool.report()["switches"]), 2)
+        self.assertEqual(self.pool.db.execute("SELECT COUNT(*) FROM requests").fetchone()[0], 0)
+
+    def test_attempted_account_is_not_reused_after_balance_recovers(self):
+        self.pool.choose("one")
+        self.calls.clear()
+        self.assertEqual(self.pool.choose("one", {"alpha"}), "beta")
+        self.assertEqual(self.calls, [])
+        with self.assertRaises(PoolError):
+            self.pool.choose("one", {"alpha", "beta"})
 
     def test_unknown_normal_blocks_reserve_and_failed_sweep_does_not_repeat(self):
         self.balances["alpha"] = PoolError("synthetic failure")
@@ -132,13 +154,13 @@ class StateTests(unittest.TestCase):
     def test_weekly_boundary_and_first_use_after_missed_deadline(self):
         self.pool.choose("one")
         self.now = dt.datetime(2026, 1, 12, 7, 59).timestamp()
-        self.assertFalse(self.pool.refresh_due())
+        self.assertTrue(self.pool.refresh_due())
         self.now = dt.datetime(2026, 1, 12, 8).timestamp()
         self.assertTrue(self.pool.refresh_due())
         self.assertFalse(self.pool.refresh_due())
         self.now = dt.datetime(2026, 1, 21, 12).timestamp()
         self.pool.choose("one")
-        self.assertEqual(len(self.calls), 9)
+        self.assertEqual(len(self.calls), 12)
         self.assertEqual(week_boundary(self.now), dt.datetime(2026, 1, 19, 8).timestamp())
 
     def test_query_failure_keeps_positive_snapshot_and_binding(self):
