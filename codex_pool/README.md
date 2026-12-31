@@ -30,7 +30,7 @@ session affinity, quota snapshots, and a private SQLite usage ledger.
 
    `profile` 为 Codex 0.178.0+ 创建 `$CODEX_HOME/pool.config.toml`（默认 `~/.codex/pool.config.toml`），写入本地网关地址、默认模型、`medium` reasoning effort 及本地访问令牌，权限为 `0600`，不修改 `config.toml`。已有不同内容的 profile 不会被覆盖。生成 profile 不查询额度。
 
-   `serve` 首次启动会执行一次全账户额度查询，之后每天 00:00 刷新，并在周一 08:00 再刷新一次；上述时区使这两个时间按北京时间执行。进程需要持续运行；`Ctrl+C` 停止网关，但保留 SQLite 绑定和账本。再次启动会沿用状态。
+   `serve` 首次启动会执行一次全账户额度查询，之后每天 23:00 刷新，并在周一 08:00 再刷新一次；上述时区使这两个时间按北京时间执行。进程需要持续运行；`Ctrl+C` 停止网关，但保留 SQLite 绑定和账本。再次启动会沿用状态。
 
 4. 在终端 B 查看状态，等首次刷新结束，再从项目目录启动 Codex：
 
@@ -103,7 +103,7 @@ Codex 0.178.0 禁止在 resume 时更换历史会话的 provider ID。已有直�
 - Low-priority accounts are eligible for new bindings only when **all normal
   accounts are known exhausted**. Unknown balances do not unlock reserves.
   Replenishment does not evict existing positive-balance bindings.
-- Refresh all configured accounts daily at 00:00 and again at Monday 08:00 in
+- Refresh all configured accounts daily at 23:00 and again at Monday 08:00 in
   the gateway process's local timezone, or on first startup/use after a deadline. Initial setup
   requires one full snapshot. Within a sweep, only failed accounts retry, with
   two seconds between attempts, up to twenty retries after the initial query.
@@ -338,7 +338,7 @@ codex-pool report
 
 Run `serve` in one persistent terminal or an existing user service manager.
 Its file lock prevents two processes using the same state. Set the service's
-local timezone appropriately for daily 00:00 and Monday 08:00. `profile` creates the private
+local timezone appropriately for daily 23:00 and Monday 08:00. `profile` creates the private
 `$CODEX_HOME/pool.config.toml` (default `~/.codex/pool.config.toml`) without
 modifying the base `config.toml`, sessions, or permission settings. Repeating it
 is idempotent when its contents match; a differing existing file is preserved

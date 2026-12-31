@@ -353,7 +353,7 @@ def serve(config):
 
     thread = threading.Thread(target=refresh, daemon=True)
     thread.start()
-    print("Codex pool listening on loopback port %d; daily midnight and Monday 08:00 refresh use system local time" % config.port, flush=True)
+    print("Codex pool listening on loopback port %d; daily 23:00 and Monday 08:00 refresh use system local time" % config.port, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

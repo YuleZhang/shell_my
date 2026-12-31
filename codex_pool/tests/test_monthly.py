@@ -106,7 +106,7 @@ class MonthlyTests(unittest.TestCase):
             self.assertFalse(a["refresh_complete"])
         self.assertFalse(self.pool.refresh_due())
 
-    def test_midnight_and_monday_refreshes_are_distinct_and_restart_safe(self):
+    def test_daily_and_monday_refreshes_are_distinct_and_restart_safe(self):
         self.pool.refresh_due()
         self.now = dt.datetime(2027, 1, 4).timestamp()
         for value in self.balances.values():
@@ -121,6 +121,40 @@ class MonthlyTests(unittest.TestCase):
         self.assertEqual(refresh_boundary(self.now), self.now)
         self.assertFalse(self.pool.refresh_due())
         self.assertEqual(len(self.calls), 9)
+
+    def test_refresh_schedule_uses_2300_and_monday_0800(self):
+        cases = [
+            ((2026, 12, 31, 22, 59, 59), (2026, 12, 30, 23), (2026, 12, 31, 23), "daily"),
+            ((2026, 12, 31, 23), (2026, 12, 31, 23), (2027, 1, 1, 23), "daily"),
+            ((2027, 1, 1, 0), (2026, 12, 31, 23), (2027, 1, 1, 23), "daily"),
+            ((2027, 1, 1, 23), (2027, 1, 1, 23), (2027, 1, 2, 23), "monthly"),
+            ((2027, 1, 2, 0), (2027, 1, 1, 23), (2027, 1, 2, 23), "monthly"),
+            ((2027, 1, 3, 23), (2027, 1, 3, 23), (2027, 1, 4, 8), "daily"),
+            ((2027, 1, 4, 0), (2027, 1, 3, 23), (2027, 1, 4, 8), "daily"),
+            ((2027, 1, 4, 8), (2027, 1, 4, 8), (2027, 1, 4, 23), "weekly"),
+            ((2027, 1, 4, 23), (2027, 1, 4, 23), (2027, 1, 5, 23), "daily"),
+        ]
+        for now, cycle, next_due, reason in cases:
+            with self.subTest(now=now):
+                self.assertEqual(refresh_schedule(dt.datetime(*now).timestamp()), {
+                    "cycle": dt.datetime(*cycle).timestamp(),
+                    "next_due": dt.datetime(*next_due).timestamp(), "reason": reason})
+
+    def test_daily_refresh_runs_at_2300_without_repeating_at_midnight_or_restart(self):
+        self.pool.refresh_due()
+        self.calls.clear()
+        self.now = dt.datetime(2026, 12, 31, 22, 59, 59).timestamp()
+        self.assertFalse(self.pool.refresh_due())
+        self.now += 1
+        self.assertTrue(self.pool.refresh_due())
+        self.assertCountEqual(self.calls, self.balances)
+        self.calls.clear()
+        self.now = dt.datetime(2027, 1, 1).timestamp()
+        self.assertFalse(self.pool.refresh_due())
+        self.pool.close()
+        self.pool = Pool(self.config, self.query, lambda: self.now)
+        self.assertFalse(self.pool.refresh_due())
+        self.assertEqual(self.calls, [])
 
     def test_background_retry_does_not_block_cached_healthy_binding(self):
         self.pool.choose("one")

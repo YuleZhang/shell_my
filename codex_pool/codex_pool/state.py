@@ -34,18 +34,22 @@ def week_boundary(now):
 
 
 def refresh_boundary(now):
-    midnight = dt.datetime.fromtimestamp(now).replace(hour=0, minute=0, second=0, microsecond=0)
-    return max(midnight.timestamp(), week_boundary(now))
+    daily = dt.datetime.fromtimestamp(now).replace(hour=23, minute=0, second=0, microsecond=0)
+    if daily.timestamp() > now:
+        daily -= dt.timedelta(days=1)
+    return max(daily.timestamp(), week_boundary(now))
 
 
 def refresh_schedule(now):
     local = dt.datetime.fromtimestamp(now)
-    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    daily = local.replace(hour=23, minute=0, second=0, microsecond=0)
     boundary = refresh_boundary(now)
-    reason = "weekly" if boundary == week_boundary(now) else ("monthly" if local.day == 1 else "daily")
-    next_due = (midnight + dt.timedelta(days=1)).timestamp()
-    if local.weekday() == 0 and local.hour < 8:
-        next_due = midnight.replace(hour=8).timestamp()
+    reason = "weekly" if boundary == week_boundary(now) else (
+        "monthly" if dt.datetime.fromtimestamp(boundary).day == 1 else "daily")
+    if daily.timestamp() <= now:
+        daily += dt.timedelta(days=1)
+    weekly = dt.datetime.fromtimestamp(week_boundary(now)) + dt.timedelta(days=7)
+    next_due = min(daily.timestamp(), weekly.timestamp())
     return {"cycle": boundary, "reason": reason, "next_due": next_due}
 
 
