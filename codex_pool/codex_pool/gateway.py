@@ -21,17 +21,15 @@ MAX_EVENT = 16 * 1024 * 1024
 
 
 def quota_rejected(status, raw, codes):
+    if status == 402:
+        return True
     try:
         payload = json.loads(raw)
     except (ValueError, RecursionError):
         payload = raw.decode("utf-8", "replace")
     error = payload.get("error", payload) if isinstance(payload, dict) else payload
     code = error.get("code") if isinstance(error, dict) else None
-    if isinstance(code, (str, int)) and str(code) in codes:
-        return str(code) != "40005" or status == 402
-    message = error.get("message") if isinstance(error, dict) else error
-    return (status == 402 and "40005" in codes and isinstance(message, str)
-            and message.strip().startswith("API Key quota has been exhausted."))
+    return isinstance(code, (str, int)) and str(code) in codes and str(code) != "40005"
 
 
 def identity(payload, headers):
@@ -168,7 +166,20 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/pool/status":
             self.send_json(200, self.server.pool.status())
         elif urlsplit(self.path).path == "/pool/report":
-            period = parse_qs(urlsplit(self.path).query).get("period", ["all"])[0]
+            params = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+            month = params.get("month", [None])[0]
+            if "month" in params:
+                if "period" in params or len(params["month"]) != 1:
+                    self.error(400, "invalid_report_month")
+                    return
+                try:
+                    result = self.server.pool.report(month=month)
+                except ValueError:
+                    self.error(400, "invalid_report_month")
+                    return
+                self.send_json(200, result)
+                return
+            period = params.get("period", ["all"])[0]
             if period not in ("week", "month", "all"):
                 self.error(400, "invalid_report_period")
                 return
@@ -213,10 +224,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             pool = self.server.pool
             family = pool.family(session, group, parent)
-            for attempt in range(2):
-                account = pool.choose(family)
-                if not self.relay(body, family, account, model, effort, retry=attempt == 0):
+            attempted = set()
+            for _ in range(len(pool.ids)):
+                account = pool.choose(family, attempted)
+                attempted.add(account)
+                if not self.relay(body, family, account, model, effort):
                     return
+            self.error(503, "pool_unavailable_check_status")
         except PoolError:
             self.error(503, "pool_unavailable_check_status")
         except (ValueError, TypeError, AttributeError, UnicodeError):
@@ -224,7 +238,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, http.client.HTTPException):
             self.close_connection = True
 
-    def relay(self, body, family, account, model, effort, retry):
+    def relay(self, body, family, account, model, effort):
         pool, config = self.server.pool, self.server.config
         ident = pool.begin(family, account, model, self.path, effort)
         connection = self.server.connection(config)
@@ -257,13 +271,10 @@ class Handler(BaseHTTPRequestHandler):
                 if quota_rejected(response.status, raw, config.zero_codes):
                     pool.finish(ident, "balance_exhausted")
                     pool.exhausted(account)
-                    if retry:
-                        return True
                     pool.refresh_one(account, "switch")
-                    self.error(response.status, "balance_exhausted")
-                else:
-                    pool.finish(ident, "upstream_rejected_%d" % response.status)
-                    self.error(response.status if response.status >= 400 else 502, "upstream_request_rejected")
+                    return True
+                pool.finish(ident, "upstream_rejected_%d" % response.status)
+                self.error(response.status if response.status >= 400 else 502, "upstream_request_rejected")
                 return False
             content_type = response.getheader("Content-Type", "application/json")
             streaming = content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
@@ -342,7 +353,7 @@ def serve(config):
 
     thread = threading.Thread(target=refresh, daemon=True)
     thread.start()
-    print("Codex pool listening on loopback port %d; weekly refresh uses system local time" % config.port, flush=True)
+    print("Codex pool listening on loopback port %d; daily midnight and Monday 08:00 refresh use system local time" % config.port, flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

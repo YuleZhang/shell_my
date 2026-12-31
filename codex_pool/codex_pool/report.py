@@ -7,6 +7,88 @@ from collections import Counter
 from decimal import Decimal
 
 
+def _safe_label(value, limit=80):
+    text = "".join(c if c.isprintable() else " " for c in str(value))
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _timestamp(value):
+    if value is None:
+        return "unknown"
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        try:
+            return dt.datetime.fromtimestamp(value).strftime("%Y-%m-%d %H:%M:%S")
+        except (ValueError, OverflowError, OSError):
+            return "unknown"
+    return _safe_label(value)
+
+
+def _actual_amount(value):
+    if value is None:
+        return "—"
+    try:
+        amount = Decimal(str(value))
+        if not amount.is_finite():
+            return "—"
+    except ArithmeticError:
+        return "—"
+    return format(amount, ",.4f")
+
+
+def render_monthly_actual(ledger):
+    month = _safe_label(ledger.get("month", "unknown"), 7)
+    currency = _safe_label(ledger.get("currency", "unknown"), 12)
+    expected = ledger.get("expected_accounts")
+    known = ledger.get("known_accounts")
+    missing = ledger.get("missing_accounts") or []
+    stale = set(ledger.get("stale_accounts") or [])
+    unsettled = set(ledger.get("unsettled_accounts") or [])
+    complete = bool(ledger.get("complete"))
+    finalized = bool(ledger.get("finalized"))
+    as_of = _timestamp(ledger.get("as_of"))
+    accounts = ledger.get("accounts") or []
+    settled = (complete and finalized and ledger.get("confirmed_total") is not None
+               and known == expected and not missing and not stale and not unsettled
+               and all(account.get("finalized") and not account.get("quota_error") for account in accounts))
+
+    lines = ["全账户真实消费（%s · %s）" % (month, currency)]
+    if settled:
+        lines.append("月度已结算总额：%s %s" % (_actual_amount(ledger.get("confirmed_total")), currency))
+    elif ledger.get("confirmed_total") is None:
+        lines.append("已观察部分合计：— %s（未知，不是 0）" % currency)
+    else:
+        lines.append("已观察部分合计：%s %s（不是完整月度总额）" %
+                     (_actual_amount(ledger.get("confirmed_total")), currency))
+    lines.append("账户覆盖：%s/%s · 报表时间 %s" % (
+        "未知" if known is None else _safe_label(known),
+        "未知" if expected is None else _safe_label(expected), as_of))
+    checked = [a["checked"] for a in accounts if a.get("checked") is not None]
+    if checked:
+        lines.append("额度采集时间：%s ～ %s" % (_timestamp(min(checked)), _timestamp(max(checked))))
+
+    states = []
+    errors = sum(bool(a.get("quota_error")) for a in accounts)
+    if errors:
+        states.append("额度查询失败 %d" % errors)
+    if not complete or missing:
+        states.append("覆盖不完整")
+    if stale:
+        states.append("含过期快照")
+    if unsettled:
+        states.append("等待上游结算")
+    if not finalized:
+        try:
+            observed = dt.datetime.fromtimestamp(ledger["as_of"]).strftime("%Y-%m")
+        except (KeyError, TypeError, ValueError, OverflowError, OSError):
+            observed = str(ledger.get("as_of", ""))[:7]
+        states.append("当前月未最终结算" if month >= observed else "历史月待结算")
+    if not settled:
+        lines.append("状态：" + " · ".join(states or ["未最终结算"]))
+    else:
+        lines.append("状态：已最终结算")
+    return "\n".join(lines)
+
+
 def risk_level(anomalies, requests):
     if not requests:
         return None
@@ -145,6 +227,11 @@ def budget_report(rows, samples, prices, currency, now, period):
 
 
 def render_report(data):
+    if "budget" not in data:
+        ledger = data.get("monthly_actual")
+        if not isinstance(ledger, dict):
+            return "Monthly upstream quota actual: unknown"
+        return render_monthly_actual(ledger)
     budget = data["budget"]
     models = budget["models"]
     currency = budget["currency"]
@@ -201,7 +288,7 @@ def render_report(data):
              "全部请求 %d · 成功 %d · 异常 %d · 进行中 %d · 成功请求用量完整 %d/%d" %
              (workload["requests"], requests, workload["failed_requests"], workload["in_flight"],
               workload["priceable_requests"], requests),
-             "", "模型用量与费用（全池成功请求，%s）" % currency]
+             "", "1. 当前期间 Token 实况、费用估算与预测（全池成功请求，%s）" % currency]
 
     def percent(rate):
         return "—" if rate is None else "%.2f%%" % (100 * rate)
@@ -240,12 +327,7 @@ def render_report(data):
                                  percent(info["anomalies"] / info["requests"]))
         calibration.append([label(row["model"]), tokens(info["input_tokens"] + info["output_tokens"]),
                             percent(info["cache_hit_rate"]), money_cell(info["amount"]), anomaly, risk])
-    if calibration:
-        lines.extend(["", "余额校准样本（近 30 天，%s，已计入对应期间用量）" % currency,
-                      table(["模型", "样本用量", "缓存命中率", "消费增量", "异常请求", "风险"],
-                            calibration, (1, 2, 3, 4)),
-                      "异常率低于 10% 为低风险。402/403/502 和额度耗尽拒绝已排除，网关外消费可能抬高单价。"])
-    lines.extend(["", "预算对比（相同 token 用量，%s）" % currency])
+    lines.extend(["", "费用估算与预测（相同 token 用量，%s；不是账户真实月度消费）" % currency])
     if priced:
         rows = []
         for row in sorted(priced, key=lambda r: (r["observed_workload_cost"] is None,
@@ -285,16 +367,13 @@ def render_report(data):
         lines.append(table(["最近切换（最多 10 条）", "原账户", "新账户"],
             [[dt.datetime.fromtimestamp(r["at"]).strftime("%Y-%m-%d %H:%M:%S"),
               label(r["old_account"]), label(r["new_account"])] for r in switches[:10]]))
-    if reasons:
-        names = {"interrupted": "历史中断（未记录断开位置）", "client_disconnected": "客户端连接断开",
-                 "upstream_timeout": "上游超时", "upstream_transport_error": "上游传输错误",
-                 "gateway_error": "网关处理错误", "stream_incomplete": "上游缺少结束事件",
-                 "balance_exhausted": "额度耗尽拒绝", "response.failed": "上游生成失败",
-                 "response.incomplete": "上游生成不完整"}
-        lines.extend(["", "未完成请求分类", table(["原因", "请求"],
-            [[names.get(reason, "上游 HTTP " + reason[len("upstream_rejected_"):] if reason.startswith("upstream_rejected_")
-                        else label(reason)), count] for reason, count in sorted(reasons.items(), key=lambda r: -r[1])], (1,))])
-    lines.extend(["", "— 表示未知，不是 0；* 表示部分费用。输入已包含缓存读/写，勿重复相加。",
-                  "K/M/B 为千/百万/十亿 token。预算受缓存比例、计费延迟和日均用量影响。",
-                  "完整数值、覆盖率与校准明细：codex-pool report --period %s --json（只读，不查询额度）。" % budget["period"]])
+    ledger = data.get("monthly_actual")
+    if calibration or isinstance(ledger, dict):
+        lines.extend(["", "2. 余额校准与真实消费"])
+    if calibration:
+        lines.extend(["校准样本（近 30 天，%s；用于单价校准）" % currency,
+                      table(["模型", "样本用量", "缓存命中率", "消费增量", "异常请求", "风险"],
+                            calibration, (1, 2, 3, 4))])
+    if isinstance(ledger, dict):
+        lines.extend(["", render_monthly_actual(ledger)])
     return "\n".join(lines)

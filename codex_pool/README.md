@@ -30,7 +30,7 @@ session affinity, quota snapshots, and a private SQLite usage ledger.
 
    `profile` 为 Codex 0.178.0+ 创建 `$CODEX_HOME/pool.config.toml`（默认 `~/.codex/pool.config.toml`），写入本地网关地址、默认模型、`medium` reasoning effort 及本地访问令牌，权限为 `0600`，不修改 `config.toml`。已有不同内容的 profile 不会被覆盖。生成 profile 不查询额度。
 
-   `serve` 首次启动会执行一次全账户额度查询；上述时区使周一 08:00 按北京时间执行。进程需要持续运行；`Ctrl+C` 停止网关，但保留 SQLite 绑定和账本。再次启动会沿用状态。
+   `serve` 首次启动会执行一次全账户额度查询，之后每天 00:00 刷新，并在周一 08:00 再刷新一次；上述时区使这两个时间按北京时间执行。进程需要持续运行；`Ctrl+C` 停止网关，但保留 SQLite 绑定和账本。再次启动会沿用状态。
 
 4. 在终端 B 查看状态，等首次刷新结束，再从项目目录启动 Codex：
 
@@ -52,7 +52,7 @@ session affinity, quota snapshots, and a private SQLite usage ledger.
 
    原生子会话和 fork 的关系自动识别，无需额外参数。手动关联不同新会话时使用相同的 `X-Codex-Pool-Group`，恢复时可省略该覆盖项。不要把所有任务都放进同一个 group，否则会减少跨账号均衡分配的机会。
 
-6. 查看预算记录：
+6. 查看用量、预算与真实额度记录：
 
    ```sh
    codex-pool status
@@ -60,11 +60,15 @@ session affinity, quota snapshots, and a private SQLite usage ledger.
    codex-pool report
    codex-pool report --period month
    codex-pool report --period all --json
+   codex-pool report --month 2026-01
+   codex-pool report --month 2026-01 --json
    ```
 
-   `status` 默认按普通/备用账号分组显示剩余额度进度条、剩余/总额、绑定会话数及刷新结果；`--json` 保留机器可读输出。进度条显示额度快照，查询失败时保留的旧值标为 `STALE`，未知额度不会显示为零。查询中的账号显示尝试次数，达到上限后明确标为 `FAILED 21/21`。
+   `status` 默认按普通/备用账号分组显示剩余额度进度条、剩余/总额、绑定会话数及刷新结果；`--json` 保留机器可读输出。进度条显示额度快照，查询失败时保留的旧值标为 `STALE`，未知额度不会显示为零。状态会显示最近尝试时间、快照时间、失败类型和下次刷新时间；仍有额度查询错误时汇总不会显示 `COMPLETE`。月度真实消费缺少结算证据时显示待结算，不按完整总额呈现。
 
-   `report` 默认汇总本周全池成功请求的用量和费用。异常与进行中请求单独计数，原始账本保留所有请求。本期估算按各模型的可定价用量计算，余额校准样本用于推算单价，不重复加到本期费用中；`--period month` 选择本月，`--period all` 选择全部记录。Token 使用 K/M/B 缩写，未知金额显示 `—`，部分费用标记 `*`，不代表免费；`--json` 保留完整数值、请求覆盖率、按日期/账号/模型的账本和校准明细。池中后续的账号切换不需要重新启动 CLI。
+   `report` 默认汇总本周全池成功请求的 Token 实况、费用估算与预测。异常与进行中请求单独计数，原始账本保留所有请求。本期估算按各模型的可定价用量计算，余额校准样本用于推算单价，不重复加到本期费用中；`--period month` 选择本月，`--period all` 选择全部记录。Token 使用 K/M/B 缩写，未知金额显示 `—`，部分费用标记 `*`，不代表免费；`--json` 保留完整数值、请求覆盖率、按日期/账号/模型的账本和校准明细。
+
+   普通报告的“余额校准与真实消费”模块汇总近 30 天校准样本与当前自然月的全账户真实消费，只显示月度合计、覆盖率和状态，不逐账户展开。校准样本消费增量用于单价校准，与全账户月度累计消费分别展示，不相加；月度消费包含网关外消费，不按请求估算。`--month YYYY-MM` 只返回该月真实额度数据，不包含 Token 预算或预测；它与 `--period` 互斥，月份必须严格为有效的四位年份和两位月份。覆盖缺失、快照过期或尚未结算时只显示已观察部分合计，当前月未最终结算和历史月待结算会明确区分；没有上游最终结算证据就保持待结算，未知金额不会变成 0。月度不会因本地时间跨月而静默清零，真实周期以上游快照为准。池中后续的账号切换不需要重新启动 CLI。
 
 ### 沿用已有 profile 和历史会话
 
@@ -84,13 +88,14 @@ Codex 0.178.0 禁止在 resume 时更换历史会话的 provider ID。已有直�
 
 - Balance **new session families** across normal-priority accounts, preferring
   fewer recent bindings, then lower quota utilization and observed consumption. Existing sessions are
-  sticky. Twelve hours is a minimum binding interval, **not a rotation timer**.
-  Positive-balance sessions do not rotate, even after twelve hours.
+  sticky. The twelve-hour window counts recent active bindings for new-family
+  balancing; it is **not a rotation timer**. Positive-balance sessions do not
+  rotate, even after twelve hours. Confirmed exhaustion permits an immediate switch.
 - Resume uses the original session binding, persisted across gateway restarts.
   Explicit groups and parent session IDs let related sessions share an account.
   Never infer relatedness from the working directory.
-- Zero balance is the sole automatic early-switch exception. A configured,
-  verified upstream zero-balance error can mark an account exhausted. A generic
+- Quota exhaustion permits an automatic early switch. HTTP 402 or a configured,
+  verified upstream zero-balance error marks an account exhausted. A generic
   429, transport failure, authentication failure, or quota-query failure cannot.
   Confirmed exhaustion stays sticky within the billing period, even if a delayed
   quota snapshot reports a positive balance. Only a new period clears it. The
@@ -98,8 +103,8 @@ Codex 0.178.0 禁止在 resume 时更换历史会话的 provider ID。已有直�
 - Low-priority accounts are eligible for new bindings only when **all normal
   accounts are known exhausted**. Unknown balances do not unlock reserves.
   Replenishment does not evict existing positive-balance bindings.
-- Refresh all configured accounts once at Monday 08:00 in the gateway process's
-  local timezone, or on first startup/use after that deadline. Initial setup
+- Refresh all configured accounts daily at 00:00 and again at Monday 08:00 in
+  the gateway process's local timezone, or on first startup/use after a deadline. Initial setup
   requires one full snapshot. Within a sweep, only failed accounts retry, with
   two seconds between attempts, up to twenty retries after the initial query.
   Successful accounts are not queried again. Persisted per-account attempts and
@@ -108,8 +113,9 @@ Codex 0.178.0 禁止在 resume 时更换历史会话的 provider ID。已有直�
   scheduled sweep or outgoing-account update; successful accounts remain usable.
   Status and report only read cached data and never initiate retries.
 - Otherwise query **only the outgoing account** when attempting to replace an
-  exhausted binding. Select the destination from cached data. Status, resume,
-  model calls, and new positive-balance bindings do not query quota individually.
+  exhausted binding, including after an HTTP 402.
+  Select the destination from cached data. Status, ordinary resume,
+  successful model calls, and new positive-balance bindings do not query quota individually.
 - A healthy session may remain on an account indefinitely. Exact equal spending
   is incompatible with this affinity requirement; balancing is best effort when
   assigning new families, not per-request round robin.
@@ -122,17 +128,24 @@ not followed. Server-side `previous_response_id` requests are rejected because
 they can depend on the original credential. The native profile requests HTTP Responses
 with websocket support disabled.
 
-For StepGo, set `"zero_balance_codes": ["40005"]` in the private configuration.
-HTTP 402 with numeric or string code 40005, or the explicit message beginning
-`API Key quota has been exhausted.`, marks the account exhausted. A generic
-402 alone does not trigger a switch. The report counts rejected attempts and
-binding switches separately. It shows the latest ten switches and failure
+HTTP 402 marks the account exhausted and triggers a switch regardless of the
+response body or configured `zero_balance_codes`. The outgoing account's quota
+is refreshed for accounting; a delayed positive balance or failed query does
+not prevent switching. Configured quota error codes also identify exhaustion
+on other HTTP statuses, except StepGo code `40005`, which requires HTTP 402.
+The report counts rejected attempts and
+session-family binding switches separately: several families leaving one
+exhausted account can produce several switches without new rejected requests.
+It shows the latest ten switches and failure
 categories. JSON includes all switches in the selected period under `switches`
 and counts under `budget.failure_reasons`. Historical HTTP rejections keep
 their original classifications.
 
-An explicit upstream rejection with a configured zero-balance code allows at
-most one retry before any response is sent downstream. A partially streamed or
+An upstream rejection confirmed as quota exhaustion allows retrying another
+eligible account selected from cached balances before any response is sent downstream.
+Each account is attempted at most once per request. If no eligible untried
+account remains, the gateway returns HTTP 503 `pool_unavailable_check_status`.
+A partially streamed or
 ambiguously timed-out request is never replayed by the gateway. Credential
 rotation cannot recover an interrupted response. Account-bound encrypted
 reasoning or other provider-specific references require upstream compatibility
@@ -168,7 +181,7 @@ arguments, response text, API keys, or upstream addresses.
 
 Set `"calibration_exclusive": true` in private configuration only when account
 spending goes exclusively through this gateway. Calibration reuses existing
-weekly and outgoing-account quota updates; it introduces no periodic polling or
+   scheduled and outgoing-account quota updates; it introduces no periodic polling or
 report-triggered queries. With this option enabled, startup backfills accounts
 without samples from historical snapshots up to the first live anchor. Verify
 that the historical window also had exclusive use. Direct usage can inflate
@@ -204,7 +217,7 @@ the same average volume per calendar day (including inactive days), using seven
 days and the current month's length respectively. Observation starts at the first
 successful request in the selected period; forecasts below 24 hours are provisional.
 A zero-length observation has no forecast. Week reporting begins Monday 00:00 in the gateway timezone,
-independently of the Monday 08:00 quota refresh. Unknown token breakdowns are
+independently of scheduled quota refreshes. Unknown token breakdowns are
 excluded with visible coverage counts. Cache-write workloads can use calibrated
 blended rates; configured input/read/output tariffs alone cannot price writes.
 Changing
@@ -212,6 +225,21 @@ models can change output length, cache hits, and reasoning usage, so these are
 budget scenarios, not guaranteed charges. Report-time estimates revalue known
 historical tokens using the current price evidence without overwriting recorded
 historical charges or estimates.
+
+### Real monthly upstream quota spend
+
+The report's request-cost section and forecasts are estimates based on token
+usage and configured or calibrated prices. They are separate from the monthly
+upstream quota section, which sums actual cumulative-used observations across
+all configured accounts, including usage outside this gateway. That aggregate is
+not a per-request dollar estimate and must not be added to request charges.
+
+Monthly coverage names missing, stale, and unsettled accounts. A subtotal is
+never presented as a complete total while coverage or settlement is pending.
+Unknown values remain unknown rather than becoming zero. The current month is
+normally unfinalized; older months remain visibly pending settlement until
+finalized upstream evidence exists. Local month rollover never silently resets
+the ledger or fabricates settlement.
 
 ## Installation and private configuration
 
@@ -267,7 +295,8 @@ the intended billing pool and write this normalized JSON to stdout:
   "total": "100.00",
   "used": "20.00",
   "remaining": "80.00",
-  "period_id": "2026-W01",
+  "period_id": "budget:2026-01",
+  "billing_month": "2026-01",
   "currency": "USD"
 }
 ```
@@ -277,6 +306,23 @@ currency. The adapter has a 30-second timeout; nonzero exit or malformed output
 leaves quota unknown/stale. Its stdout/stderr and exceptions are never printed.
 Provider plan eligibility and actual charge attribution remain the adapter's
 responsibility; a local profile name cannot force a provider's billing pool.
+
+For real calendar-month reports, `used` must be the upstream cumulative spend
+for `billing_month` (`YYYY-MM`), never a locally estimated amount. A monthly
+suffix in `period_id` can identify legacy monthly snapshots. Opaque or nonmonthly
+periods remain usable for routing, but their monthly attribution is unknown and
+visible in status; a weekly quota must not be assigned to a calendar month.
+Each observation replaces the previous cumulative amount for its account and
+billing period. A reset starts a new month's record without subtracting from the
+previous month. Existing observations are preserved as unfinalized.
+
+Adapters with verified historical billing evidence may optionally return a
+`history` list of records with the same monetary fields, `period_id`,
+`billing_month`, `currency`, and a boolean `finalized`. Only provider-confirmed
+settlement may set `finalized` to true. Daily current-period observations alone
+do not establish a previous month's final bill; a midnight query can already
+return the new period. The report retains the last confirmed old-period amount
+and shows pending settlement rather than filling a gap with an estimate.
 
 ## Usage
 
@@ -292,7 +338,7 @@ codex-pool report
 
 Run `serve` in one persistent terminal or an existing user service manager.
 Its file lock prevents two processes using the same state. Set the service's
-local timezone appropriately for Monday 08:00. `profile` creates the private
+local timezone appropriately for daily 00:00 and Monday 08:00. `profile` creates the private
 `$CODEX_HOME/pool.config.toml` (default `~/.codex/pool.config.toml`) without
 modifying the base `config.toml`, sessions, or permission settings. Repeating it
 is idempotent when its contents match; a differing existing file is preserved

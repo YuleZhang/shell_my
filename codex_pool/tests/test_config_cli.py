@@ -1,4 +1,5 @@
 import contextlib
+import datetime as dt
 import io
 import json
 import os
@@ -134,8 +135,47 @@ class ConfigCliTests(unittest.TestCase):
             if flags:
                 self.assertEqual(json.loads(output.getvalue()), data)
             else:
-                self.assertIn("模型用量与费用", output.getvalue())
+                self.assertIn("当前期间 Token 实况、费用估算与预测", output.getvalue())
                 self.assertIn("本期暂无请求", output.getvalue())
+
+    def test_report_month_uses_month_endpoint_and_renders_only_monthly_actual(self):
+        ledger = {"month": "2026-01", "currency": "USD", "as_of": 1, "confirmed_total": None,
+                  "expected_accounts": 2, "known_accounts": 1, "missing_accounts": ["beta"],
+                  "stale_accounts": [], "unsettled_accounts": ["alpha"], "complete": False,
+                  "finalized": False, "accounts": [{"account": "alpha", "used": "4.25", "checked": 1,
+                  "finalized": False, "quota_error": False, "periods": ["2026-01"]}],
+                  "scope": "all accounts"}
+        data = {"monthly_actual": ledger}
+        for flags in ([], ["--json"]):
+            output = io.StringIO()
+            with patch("codex_pool.cli.request_local", return_value=data) as request, \
+                 contextlib.redirect_stdout(output):
+                self.assertEqual(main(["--config", str(self.path), "report", "--month", "2026-01"] + flags), 0)
+            request.assert_called_once_with(unittest.mock.ANY, "/pool/report?month=2026-01")
+            if flags:
+                self.assertEqual(json.loads(output.getvalue()), data)
+            else:
+                self.assertIn("全账户真实消费", output.getvalue())
+                self.assertIn("未知，不是 0", output.getvalue())
+                self.assertNotIn("预算", output.getvalue())
+
+    def test_report_month_is_strict_and_mutually_exclusive_with_period(self):
+        invalid = ("2026-1", "2026-13", "2026-00", "26-01", "2026-01-01", "2026/01")
+        with patch("codex_pool.cli.request_local") as request, contextlib.redirect_stderr(io.StringIO()):
+            for month in invalid:
+                with self.subTest(month=month), self.assertRaises(SystemExit) as error:
+                    main(["--config", str(self.path), "report", "--month", month])
+                self.assertEqual(error.exception.code, 2)
+            with self.assertRaises(SystemExit) as error:
+                main(["--config", str(self.path), "report", "--period", "month", "--month", "2026-01"])
+            self.assertEqual(error.exception.code, 2)
+        request.assert_not_called()
+
+    def test_report_default_period_remains_week(self):
+        with patch("codex_pool.cli.request_local", return_value={}) as request, \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--config", str(self.path), "report", "--json"]), 0)
+        self.assertEqual(request.call_args[0][1], "/pool/report?period=week")
 
     def test_calibration_exclusivity_requires_explicit_boolean(self):
         self.assertFalse(Config(self.path).calibration_exclusive)
@@ -153,7 +193,8 @@ class ConfigCliTests(unittest.TestCase):
                             for tier in ("normal", "low")
                             for name, left in [(tier + "-unknown", None), (tier + "-a", "9.5"),
                                                (tier + "-z", "10.25"), (tier + "-zero", "0")]]
-        rows = [line.split()[0] for line in render_status(data).splitlines() if line.startswith("  ")]
+        account_text = render_status(data).split("\n\nBars:", 1)[0]
+        rows = [line.split()[0] for line in account_text.splitlines() if line.startswith("  ")]
         self.assertEqual(rows, [tier + suffix for tier in ("normal", "low")
                                for suffix in ("-z", "-a", "-zero", "-unknown")])
 
@@ -176,6 +217,34 @@ class ConfigCliTests(unittest.TestCase):
         beta.update(total="100", remaining="10", refresh_attempts=2)
         self.assertIn("RETRY 2/21 STALE", render_status(data))
         self.assertIn("\033", render_status(data, color=True))
+
+    def test_status_surfaces_failures_schedule_times_and_pending_monthly_facts(self):
+        data = {"accounts": [{"id": "alpha", "priority": "normal", "total": "100", "remaining": "75",
+                              "checked": 100, "last_attempt": 200, "refresh_complete": 1,
+                              "refresh_attempts": 1, "quota_error": 0, "exhausted": 0,
+                              "error_kind": "invalid_quota_snapshot", "stale": True}],
+                "bindings": [], "in_flight": 0, "timezone": "Asia/Shanghai", "currency": "USD",
+                "refresh_in_progress": False, "refresh_max_attempts": 21,
+                "refresh_schedule": {"cycle": 100,
+                                     "reason": "scheduled", "next_due": 300},
+                "monthly_unsettled": ["2025-12"],
+                "monthly_actual": {"month": "2026-01", "currency": "USD", "as_of": 200,
+                    "confirmed_total": None, "expected_accounts": 1, "known_accounts": 0,
+                    "missing_accounts": ["alpha"], "stale_accounts": ["alpha"],
+                    "unsettled_accounts": ["alpha"], "complete": False, "finalized": False,
+                    "accounts": [], "scope": "all accounts"}}
+        text = render_status(data, unicode=False)
+        self.assertIn("INCOMPLETE", text)
+        self.assertIn("1 quota errors", text)
+        self.assertIn("INVALID SNAPSHOT", text)
+        self.assertIn("STALE", text)
+        self.assertIn("attempt " + dt.datetime.fromtimestamp(200).strftime("%Y-%m-%d %H:%M:%S"), text)
+        self.assertIn("snapshot " + dt.datetime.fromtimestamp(100).strftime("%Y-%m-%d %H:%M:%S"), text)
+        self.assertIn("Refresh schedule:", text)
+        self.assertIn("next " + dt.datetime.fromtimestamp(300).strftime("%Y-%m-%d %H:%M:%S"), text)
+        self.assertIn("未知，不是 0", text)
+        self.assertNotIn("账户明细", text)
+        self.assertIn("Pending settlement months: 2025-12", text)
 
 
 if __name__ == "__main__":
