@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
+from codex_pool.cli import request_local
 from codex_pool.config import PoolError
 from codex_pool.gateway import Events, Gateway, Handler, identity, local_token
 from codex_pool.state import Pool
@@ -117,6 +118,57 @@ class GatewayTests(unittest.TestCase):
         status, body = response.status, response.read()
         conn.close()
         return status, body, raw
+
+    def test_manual_refresh_runs_in_background_and_coalesces_overlapping_requests(self):
+        self.pool.choose("one")
+        bindings = self.pool.status()["bindings"]
+        self.queries.clear()
+        entered, release = threading.Event(), threading.Event()
+        query = self.pool.query
+
+        def slow_query(account):
+            entered.set()
+            release.wait(5)
+            return query(account)
+
+        self.pool.query = slow_query
+        try:
+            self.assertEqual(request_local(self.config, "/pool/refresh", method="POST"), {"started": True})
+            self.assertTrue(entered.wait(2))
+            status = request_local(self.config, "/pool/status")
+            self.assertTrue(status["refresh_in_progress"])
+            self.assertEqual(status["bindings"], bindings)
+            self.assertEqual(request_local(self.config, "/pool/refresh", method="POST"), {"started": False})
+            self.assertFalse(self.pool.refresh_due())
+        finally:
+            release.set()
+            self.assertTrue(self.pool.refresh_done.wait(5))
+        self.assertCountEqual(self.queries, self.balances)
+        status = request_local(self.config, "/pool/status")
+        self.assertTrue(all(a["refresh_complete"] for a in status["accounts"]))
+        self.assertFalse(self.pool.refresh_due())
+
+    def test_manual_refresh_requires_authentication_and_empty_post(self):
+        cases = [
+            ("GET", self.token, None, {}, 404),
+            ("POST", "invalid-token", None, {}, 401),
+            ("POST", self.token, b"{}", {}, 400),
+            ("POST", self.token, None, {"Transfer-Encoding": "chunked"}, 400),
+            ("POST", self.token, None, {"Content-Encoding": "gzip"}, 400),
+            ("POST", self.token, None, {"Content-Length": "invalid"}, 400),
+        ]
+        for method, token, body, extra, expected in cases:
+            with self.subTest(method=method, extra=extra):
+                connection = http.client.HTTPConnection("127.0.0.1", self.gateway.server_port, timeout=5)
+                try:
+                    connection.request(method, "/pool/refresh", body=body,
+                                       headers={"Authorization": "Bearer " + token, **extra})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, expected)
+                    response.read()
+                finally:
+                    connection.close()
+        self.assertEqual(self.queries, [])
 
     def test_effort_is_reported_only_for_recognized_values(self):
         for effort in ("medium", "high", "arbitrary"):

@@ -193,6 +193,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return
+        if self.path == "/pool/refresh":
+            if (self.headers.get("Transfer-Encoding")
+                    or self.headers.get("Content-Encoding", "identity") != "identity"
+                    or self.headers.get("Content-Length", "0") != "0"):
+                self.error(400, "refresh_requires_empty_body")
+                return
+            started = self.server.pool.refresh_due(force=True, background=True)
+            self.send_json(202, {"started": started})
+            return
         if self.path not in ("/v1/responses", "/v1/responses/compact"):
             self.error(404, "unknown_endpoint")
             return

@@ -238,7 +238,7 @@ class Pool:
                                 "quota_error=?,error_kind=?, exhausted=? WHERE id=?", (str(total), str(used),
                                 str(remaining), period, now, int(stale_period), "period_not_rolled_over" if stale_period else None,
                                 int(exhausted), account))
-                if reason in ("initial", "weekly", "daily", "monthly"):
+                if reason in ("initial", "weekly", "daily", "monthly", "manual"):
                     self.db.execute("UPDATE refresh_accounts SET complete=? WHERE account=?", (int(not stale_period), account))
                 self._calibrate(account, query_started, now, used, total, period, reason)
             return not stale_period
@@ -319,7 +319,7 @@ class Pool:
                          self.config.currency, status, anomalies))
         return True
 
-    def refresh_due(self):
+    def refresh_due(self, force=False, background=False):
         with self.lock:
             if not self.refresh_done.is_set():
                 return False
@@ -329,7 +329,7 @@ class Pool:
             with self.db:
                 self.db.executemany("INSERT OR IGNORE INTO monthly_members VALUES (?,?)",
                                     [(dt.datetime.fromtimestamp(self.clock()).strftime("%Y-%m"), account) for account in sorted(self.ids)])
-                if not old or old[0] != boundary:
+                if force or not old or old[0] != boundary:
                     self.db.execute("DELETE FROM refresh_accounts")
                     self.db.executemany("INSERT INTO refresh_accounts VALUES (?,0,0)",
                                         [(account,) for account in sorted(self.ids)])
@@ -359,14 +359,24 @@ class Pool:
                     self.db.execute("UPDATE refresh_accounts SET attempts=attempts+1 WHERE account=?", (account,))
                 if attempts:
                     time.sleep(QUOTA_RETRY_DELAY_SECONDS)
-                if self.refresh_one(account, schedule["reason"] if old else "initial"):
+                if self.refresh_one(account, "manual" if force else schedule["reason"] if old else "initial"):
                     return
 
-        try:
-            with ThreadPoolExecutor(max_workers=min(4, len(pending))) as workers:
-                list(workers.map(refresh, pending))
-        finally:
-            self.refresh_done.set()
+        def sweep():
+            try:
+                with ThreadPoolExecutor(max_workers=min(4, len(pending))) as workers:
+                    list(workers.map(refresh, pending))
+            finally:
+                self.refresh_done.set()
+
+        if background:
+            try:
+                threading.Thread(target=sweep, daemon=True).start()
+            except Exception:
+                self.refresh_done.set()
+                raise
+        else:
+            sweep()
         return True
 
     def family(self, session, explicit=None, parent=None):

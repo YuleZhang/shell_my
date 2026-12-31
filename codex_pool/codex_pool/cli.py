@@ -29,14 +29,14 @@ def report_month(value):
     return value
 
 
-def request_local(config, endpoint):
+def request_local(config, endpoint, method="GET"):
     token = private_read(config.state_dir / "gateway.key").strip()
     connection = http.client.HTTPConnection("127.0.0.1", config.port, timeout=10)
     try:
-        connection.request("GET", endpoint, headers={"Authorization": "Bearer " + token})
+        connection.request(method, endpoint, headers={"Authorization": "Bearer " + token})
         response = connection.getresponse()
-        if response.status != 200:
-            raise PoolError("Gateway refused the status request")
+        if response.status not in (200, 202):
+            raise PoolError("Gateway refused the request")
         return json.loads(response.read())
     except (OSError, ValueError, http.client.HTTPException):
         raise PoolError("Cannot contact the local gateway; start codex-pool serve") from None
@@ -190,6 +190,8 @@ def main(argv=None):
     commands.add_parser("serve", help="Run the loopback gateway in the foreground")
     status = commands.add_parser("status", help="Show cached quota bars without quota queries")
     status.add_argument("--json", action="store_true", help="Print machine-readable cached status")
+    refresh = commands.add_parser("refresh", help="Start one all-account quota refresh in the running gateway")
+    refresh.add_argument("--json", action="store_true", help="Print whether a new refresh was started")
     report = commands.add_parser("report", help="Show request estimates or real monthly upstream quota spend")
     selection = report.add_mutually_exclusive_group()
     selection.add_argument("--period", choices=("week", "month", "all"),
@@ -204,6 +206,13 @@ def main(argv=None):
         config = Config(args.config)
         if args.command == "serve":
             serve(config)
+        elif args.command == "refresh":
+            data = request_local(config, "/pool/refresh", method="POST")
+            if args.json:
+                print(json.dumps(data))
+            else:
+                print("Refresh started." if data["started"] else "Refresh already in progress.")
+                print("Run codex-pool status to check progress and quota query failures.")
         elif args.command in ("status", "report"):
             endpoint = "/pool/" + args.command
             if args.command == "report":

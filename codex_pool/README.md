@@ -42,6 +42,15 @@ session affinity, quota snapshots, and a private SQLite usage ledger.
 
    正常情况下 `refresh_in_progress` 为 `false`，至少一个普通账号有已知正余额，且 `quota_error` 为 `0`。`status` 本身不会触发查询。日常沿用原生 `codex`，通过 `-p pool` 选择本地网关；模型、权限及其它参数按 Codex 原有方式使用。
 
+   手动立即刷新一次全账户 usage：
+
+   ```sh
+   codex-pool refresh
+   codex-pool status
+   ```
+
+   `refresh` 要求网关正在运行，提交后台刷新后立即返回；已有刷新进行时沿用该轮，不另起查询。它复用定时刷新的失败重试和重启恢复机制，不改变定时刷新时间或会话绑定。命令成功表示请求已接受，查询是否成功以 `status` 为准。`codex-pool refresh --json` 返回 `{"started": true}`（新一轮）或 `{"started": false}`（已有一轮进行中）。
+
 5. 恢复会话或让多个新会话共享账号：
 
    ```sh
@@ -112,6 +121,13 @@ Codex 0.178.0 禁止在 resume 时更换历史会话的 provider ID。已有直�
   After the cap, failed accounts remain visibly unknown/stale until the next
   scheduled sweep or outgoing-account update; successful accounts remain usable.
   Status and report only read cached data and never initiate retries.
+- `codex-pool refresh` submits an authenticated, empty `POST /pool/refresh` to
+  start a fresh all-account sweep in the background, including after retry
+  exhaustion. Concurrent refresh requests reuse the active sweep. HTTP 202
+  returns `{"started": true}` for a new sweep or `{"started": false}` for an
+  existing one. Check `codex-pool status` for completion and account failures;
+  acceptance does not mean every quota query succeeded. Scheduled deadlines
+  and existing session bindings are preserved.
 - Otherwise query **only the outgoing account** when attempting to replace an
   exhausted binding, including after an HTTP 402.
   Select the destination from cached data. Status, ordinary resume,
@@ -329,6 +345,7 @@ and shows pending settlement rather than filling a gap with an estimate.
 ```sh
 codex-pool profile
 codex-pool serve
+codex-pool refresh
 codex-pool status
 codex -p pool
 codex -p pool resume SESSION_ID
