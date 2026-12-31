@@ -122,6 +122,28 @@ class ConfigCliTests(unittest.TestCase):
                 self.assertIn("RESERVE", output.getvalue())
                 self.assertNotIn("\033", output.getvalue())
 
+    def test_refresh_submits_post_and_reports_new_or_existing_sweep(self):
+        for started in (True, False):
+            for flags in ([], ["--json"]):
+                output = io.StringIO()
+                with patch("codex_pool.cli.request_local", return_value={"started": started}) as request, \
+                     contextlib.redirect_stdout(output):
+                    self.assertEqual(main(["--config", str(self.path), "refresh"] + flags), 0)
+                self.assertEqual(request.call_args.args[1], "/pool/refresh")
+                self.assertEqual(request.call_args.kwargs, {"method": "POST"})
+                if flags:
+                    self.assertEqual(json.loads(output.getvalue()), {"started": started})
+                else:
+                    self.assertIn("Refresh started." if started else "Refresh already in progress.", output.getvalue())
+                    self.assertIn("codex-pool status", output.getvalue())
+
+    def test_refresh_gateway_failure_returns_nonzero(self):
+        output = io.StringIO()
+        with patch("codex_pool.cli.request_local", side_effect=PoolError("Cannot contact the local gateway")), \
+             contextlib.redirect_stderr(output):
+            self.assertEqual(main(["--config", str(self.path), "refresh"]), 2)
+        self.assertIn("Cannot contact the local gateway", output.getvalue())
+
     def test_report_formats_budget_and_preserves_json_without_quota_queries(self):
         pool = Pool(self.fake)
         self.addCleanup(pool.close)

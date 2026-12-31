@@ -122,6 +122,51 @@ class StateTests(unittest.TestCase):
         self.assertTrue(all(a["refresh_complete"] for a in self.pool.status()["accounts"]))
         self.assertFalse(self.pool.refresh_due())
 
+    def test_manual_refresh_requeries_all_accounts_without_changing_schedule_or_bindings(self):
+        self.pool.choose("one")
+        before = self.pool.status()
+        self.calls.clear()
+        self.now += 60
+        self.balances["beta"].update(used="25", remaining="75")
+        self.assertTrue(self.pool.refresh_due(force=True))
+        self.assertCountEqual(self.calls, self.balances)
+        after = self.pool.status()
+        self.assertEqual(after["refresh_schedule"], before["refresh_schedule"])
+        self.assertEqual(after["bindings"], before["bindings"])
+        self.assertTrue(all(a["refresh_complete"] and a["refresh_attempts"] == 1 for a in after["accounts"]))
+        self.assertEqual(next(a for a in after["accounts"] if a["id"] == "beta")["used"], "25")
+        self.assertEqual(self.pool.db.execute("SELECT COUNT(*) FROM snapshots WHERE reason='manual'").fetchone()[0], 3)
+        self.pool.close()
+        self.pool = Pool(self.config, self.query, lambda: self.now)
+        self.assertFalse(self.pool.refresh_due())
+        self.assertEqual(len(self.calls), 3)
+
+    def test_manual_refresh_resets_retry_budget_and_preserves_failed_snapshot(self):
+        self.pool.refresh_due()
+        self.balances["alpha"] = PoolError("synthetic failure")
+        self.calls.clear()
+        self.assertTrue(self.pool.refresh_due(force=True))
+        self.assertEqual(self.calls.count("alpha"), 21)
+        self.assertEqual(self.calls.count("beta"), 1)
+        alpha = next(a for a in self.pool.status()["accounts"] if a["id"] == "alpha")
+        self.assertEqual(alpha["remaining"], "90")
+        self.assertTrue(alpha["quota_error"])
+        self.assertFalse(alpha["refresh_complete"])
+        self.assertFalse(self.pool.refresh_due())
+        self.balances["alpha"] = self.balances["beta"].copy()
+        self.calls.clear()
+        self.assertTrue(self.pool.refresh_due(force=True))
+        self.assertCountEqual(self.calls, self.balances)
+        self.assertTrue(all(a["refresh_complete"] for a in self.pool.status()["accounts"]))
+
+    def test_background_refresh_start_failure_can_resume(self):
+        with patch("codex_pool.state.threading.Thread.start", side_effect=RuntimeError("cannot start")):
+            with self.assertRaises(RuntimeError):
+                self.pool.refresh_due(force=True, background=True)
+        self.assertTrue(self.pool.refresh_done.is_set())
+        self.assertTrue(self.pool.refresh_due())
+        self.assertCountEqual(self.calls, self.balances)
+
     def test_restart_continues_interrupted_sweep_without_resetting_attempts(self):
         self.pool.refresh_due()
         with self.pool.db:
