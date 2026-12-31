@@ -155,7 +155,7 @@ class ConfigCliTests(unittest.TestCase):
             if flags:
                 self.assertEqual(json.loads(output.getvalue()), data)
             else:
-                self.assertIn("账户月度真实上游额度消费", output.getvalue())
+                self.assertIn("全账户真实消费", output.getvalue())
                 self.assertIn("未知，不是 0", output.getvalue())
                 self.assertNotIn("预算", output.getvalue())
 

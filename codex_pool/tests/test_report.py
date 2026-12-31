@@ -151,7 +151,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("异常 2", output)
         self.assertNotIn("用量不完整", output)
 
-    def test_report_distinguishes_failure_origins_without_changing_coverage(self):
+    def test_report_hides_failure_details_without_changing_coverage(self):
         rows = [dict(self.row, outcome=outcome, input_tokens=None, output_tokens=None)
                 for outcome in ("interrupted", "upstream_timeout", "client_disconnected", "upstream_rejected_403")]
         result = self.report(rows=rows)
@@ -159,14 +159,16 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result["failure_reasons"]["upstream_timeout"], 1)
         output = render_report({"budget": result, "calibration_samples": []})
         for text in ("未完成请求分类", "历史中断", "上游超时", "客户端连接断开", "上游 HTTP 403"):
-            self.assertIn(text, output)
+            self.assertNotIn(text, output)
+        self.assertIn("异常 4", output)
 
     def test_month_only_report_contains_real_account_wide_facts_without_budget(self):
         output = render_report({"monthly_actual": self.ledger()})
-        self.assertIn("账户月度真实上游额度消费", output)
-        self.assertIn("all configured accounts", output)
+        self.assertIn("全账户真实消费（2026-01 · CNY）", output)
+        self.assertNotIn("范围：", output)
         self.assertIn("12.5000 CNY", output)
-        self.assertIn("alpha", output)
+        self.assertNotIn("alpha", output)
+        self.assertNotIn("账户明细", output)
         self.assertIn("当前月未最终结算", output)
         self.assertIn("已观察部分合计", output)
         self.assertNotIn("月度已结算总额", output)
@@ -185,9 +187,8 @@ class ReportTests(unittest.TestCase):
         self.assertIn("覆盖不完整", output)
         self.assertIn("含过期快照", output)
         self.assertIn("等待上游结算", output)
-        self.assertIn("missing", output)
-        self.assertIn("额度查询失败", output)
-        self.assertIn("快照 unknown", output)
+        self.assertNotIn("missing", output)
+        self.assertIn("额度查询失败 1", output)
         self.assertNotIn("月度已结算总额", output)
         self.assertNotIn("0.0000", output)
 
@@ -202,15 +203,24 @@ class ReportTests(unittest.TestCase):
         failed = self.ledger(finalized=True, accounts=[dict(self.ledger()["accounts"][0], quota_error=True)])
         self.assertNotIn("月度已结算总额", render_monthly_actual(failed))
 
-    def test_normal_report_appends_monthly_actual_after_clearly_labeled_estimates(self):
-        output = render_report({"budget": self.report(), "calibration_samples": [],
-                                "monthly_actual": self.ledger()})
-        self.assertIn("1. 当前期间 Token 实况、费用估算与预测", output)
-        self.assertIn("1.3 费用估算与预测", output)
-        self.assertIn("不是账户真实月度消费", output)
-        self.assertIn("请求实扣仅来自响应明示金额", output)
-        self.assertGreater(output.index("2. 账户月度真实上游额度消费"),
-                           output.index("1.4 事实与估算"))
+    def test_report_merges_calibration_and_monthly_total_without_double_counting(self):
+        for samples in ([], [self.sample]):
+            with self.subTest(samples=bool(samples)):
+                output = render_report({"budget": self.report(samples=samples),
+                                        "calibration_samples": samples, "monthly_actual": self.ledger()})
+                self.assertIn("1. 当前期间 Token 实况、费用估算与预测", output)
+                self.assertIn("费用估算与预测", output)
+                self.assertIn("不是账户真实月度消费", output)
+                self.assertEqual(output.count("2. 余额校准与真实消费"), 1)
+                self.assertEqual(output.count("12.5000 CNY"), 1)
+                self.assertGreater(output.index("2. 余额校准与真实消费"), output.index("费用估算与预测"))
+                for removed in ("未完成请求分类", "1.4 事实与估算", "账户明细", "账户月度真实上游额度消费",
+                                "请求实扣仅来自响应明示金额", "alpha", "beta"):
+                    self.assertNotIn(removed, output)
+                if samples:
+                    self.assertIn("校准样本（近 30 天", output)
+                    self.assertIn("消费增量", output)
+                    self.assertNotIn("13.6000", output)
 
 
 if __name__ == "__main__":

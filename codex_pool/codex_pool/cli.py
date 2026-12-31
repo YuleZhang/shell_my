@@ -176,7 +176,7 @@ def render_status(data, color=False, width=110, unicode=True):
                                                    for t in (min(checked), max(checked))))
     ledger = data.get("monthly_actual")
     if isinstance(ledger, dict):
-        lines.extend(["", render_monthly_actual(ledger, summary=True).replace("2. ", "", 1)])
+        lines.extend(["", render_monthly_actual(ledger)])
     unsettled = data.get("monthly_unsettled") or []
     if unsettled:
         lines.append("Pending settlement months: " + ", ".join(safe(month) for month in unsettled))
